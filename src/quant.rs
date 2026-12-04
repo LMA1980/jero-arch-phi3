@@ -11,15 +11,22 @@ use jero_kernels_rvv::{
     AttentionMaskConfig, BaselineKernel, BlockQ8_0, BlockQ8K, Q4_0_BLOCK_BYTES,
     Q4_0_BLOCK_ELEMENTS, Q4_K_M_BLOCK_BYTES, Q4_K_M_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES,
     Q5_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES,
-    Q8_0_BLOCK_ELEMENTS, Q8_K_BLOCK_ELEMENTS, VectorKernel, bf16_to_f32_finite,
-    dequantize_token_row, f16_to_f32_finite, gemv_q4_0_q8_0_4x, gemv_q4_k_q8_k, gemv_q5_0_q8_0_4x,
-    gemv_q5_k_q8_k, gemv_q6_k_q8_k, gemv_q8_0_q8_0_4x, gqa_causal_attention_prefill_f32,
-    gqa_causal_attention_with_scratch_f32, quantize_row_q8_0_f32, quantize_row_q8_0_in_scope,
-    quantize_row_q8_k, quantize_row_q8_k_in_scope, swiglu_f32, vec_dot_bf16, vec_dot_f16,
-    vec_dot_q4_0, vec_dot_q5_0,
+    Q8_0_BLOCK_ELEMENTS, Q8_K_BLOCK_ELEMENTS, VectorKernel,
+    bf16_to_f32_finite_fast as bf16_to_f32_finite, dequantize_token_row,
+    f16_to_f32_finite_fast as f16_to_f32_finite, gemv_q4_k_q8_k, gemv_q5_k_q8_k, gemv_q6_k_q8_k,
+    gqa_causal_attention_prefill_f32, gqa_causal_attention_with_scratch_f32, quantize_row_q8_0_f32,
+    quantize_row_q8_0_in_scope, quantize_row_q8_k, quantize_row_q8_k_in_scope, swiglu_f32,
+    vec_dot_bf16, vec_dot_f16,
 };
 #[cfg(all(feature = "with-kernels", not(miri)))]
-use jero_kernels_rvv::{gqa_causal_attention_prefill_kv_heads_f32, gqa_kv_head_partition};
+use jero_kernels_rvv::{
+    gemv_q4_0_q8_0, gemv_q5_0_q8_0, gemv_q8_0_q8_0, gqa_causal_attention_prefill_kv_heads_f32,
+    gqa_kv_head_partition,
+};
+#[cfg(all(feature = "with-kernels", miri))]
+use jero_kernels_rvv::{
+    gemv_q4_0_q8_0_4x, gemv_q5_0_q8_0_4x, gemv_q8_0_q8_0_4x, vec_dot_q4_0, vec_dot_q5_0,
+};
 
 #[cfg(not(feature = "with-kernels"))]
 const Q4_0_BLOCK_ELEMENTS: usize = 32;
@@ -865,10 +872,12 @@ pub(crate) fn project_lm_head_parallel(
 /// # Errors
 /// Returns [`K3Error::TensorBoundsError`] on shape/buffer mismatch or
 /// [`K3Error::CapabilityMismatch`] on unsupported quantization formats.
-pub(crate) fn project_matvec(
+#[cfg(feature = "with-kernels")]
+pub(crate) fn project_matvec_in_scope(
     output: &mut [f32],
     weights: &TensorView<'_>,
     input: &[f32],
+    scope: Option<&ScratchScope<'_>>,
 ) -> Result<(), K3Error> {
     let expected_cols = input.len();
     let expected_rows = output.len();
@@ -884,17 +893,60 @@ pub(crate) fn project_matvec(
             ),
         });
     }
-
-    #[cfg(feature = "with-kernels")]
+    #[cfg(not(miri))]
     {
+        if scope.is_some()
+            && matches!(
+                weights.quant(),
+                QuantType::Q4_0
+                    | QuantType::Q5_0
+                    | QuantType::Q8_0
+                    | QuantType::Q4_K_M
+                    | QuantType::Q5_K
+                    | QuantType::Q6_K
+            )
+        {
+            return project_lm_head_q8_parallel(output, weights, cols, input, scope);
+        }
+        let mut shared = SharedQ8Input::new(input);
+        project_matvec_shared_q8(output, weights, &mut shared)
+    }
+    #[cfg(miri)]
+    {
+        let _ = scope;
         parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
             with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
                 project_matvec_kernels(sub_out, sub_view, cols, input)
             })
         })
     }
+}
+
+pub(crate) fn project_matvec(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+) -> Result<(), K3Error> {
+    #[cfg(feature = "with-kernels")]
+    {
+        project_matvec_in_scope(output, weights, input, None)
+    }
     #[cfg(not(feature = "with-kernels"))]
     {
+        let expected_cols = input.len();
+        let expected_rows = output.len();
+        let (rows, cols) = resolve_2d_dims(weights, expected_cols)?;
+        if rows != expected_rows {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: weights.name().to_owned(),
+                offset: weights.offset(),
+                byte_len: weights.byte_len(),
+                buffer_len: weights.as_bytes().len(),
+                reason: format!(
+                    "weight matrix output rows {rows} != expected output len {expected_rows}"
+                ),
+            });
+        }
         parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
             with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
                 project_matvec_scalar(sub_out, sub_view, sub_out.len(), cols, input)
@@ -903,7 +955,7 @@ pub(crate) fn project_matvec(
     }
 }
 
-#[cfg(feature = "with-kernels")]
+#[cfg(all(feature = "with-kernels", miri))]
 fn project_matvec_kernels(
     output: &mut [f32],
     weights: &TensorView<'_>,
@@ -954,6 +1006,13 @@ pub(crate) fn project_matvec_shared_q8(
         QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K => {
             shared.ensure_q8_k()?;
             let q8_k = shared.q8_k_slice();
+            #[cfg(not(miri))]
+            {
+                with_2d_rows_view(weights, 0, rows, cols, |view| {
+                    dispatch_q8_k_gemv(output, view, q8_k)
+                })
+            }
+            #[cfg(miri)]
             parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
                 with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
                     dispatch_q8_k_gemv(sub_out, sub_view, q8_k)
@@ -963,9 +1022,31 @@ pub(crate) fn project_matvec_shared_q8(
         QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0 => {
             shared.ensure_q8_0()?;
             let q8_0 = shared.q8_0_slice();
+            #[cfg(not(miri))]
+            {
+                with_2d_rows_view(weights, 0, rows, cols, |view| {
+                    dispatch_q8_0_gemv(output, view, q8_0)
+                })
+            }
+            #[cfg(miri)]
             parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
                 with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
                     dispatch_q8_0_gemv(sub_out, sub_view, q8_0)
+                })
+            })
+        }
+        QuantType::F16 | QuantType::BF16 => {
+            let input = shared.input;
+            #[cfg(not(miri))]
+            {
+                with_2d_rows_view(weights, 0, rows, cols, |view| {
+                    dispatch_unquant_or_f32_gemv(output, view, cols, input)
+                })
+            }
+            #[cfg(miri)]
+            parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
+                with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
+                    dispatch_unquant_or_f32_gemv(sub_out, sub_view, cols, input)
                 })
             })
         }
@@ -988,60 +1069,79 @@ fn project_lm_head_q8_parallel(
     input: &[f32],
     scope: Option<&ScratchScope<'_>>,
 ) -> Result<(), K3Error> {
+    let dispatch_k = |q8_k: &[BlockQ8K], out: &mut [f32]| -> Result<(), K3Error> {
+        #[cfg(not(miri))]
+        {
+            with_2d_rows_view(weights, 0, out.len(), cols, |view| {
+                dispatch_q8_k_gemv(out, view, q8_k)
+            })
+        }
+        #[cfg(miri)]
+        parallel_split_rows(out, 4, 8, &|sub_out, row_start| {
+            with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
+                dispatch_q8_k_gemv(sub_out, sub_view, q8_k)
+            })
+        })
+    };
+    let dispatch_0 = |q8_0: &[BlockQ8_0], out: &mut [f32]| -> Result<(), K3Error> {
+        #[cfg(not(miri))]
+        {
+            with_2d_rows_view(weights, 0, out.len(), cols, |view| {
+                dispatch_q8_0_gemv(out, view, q8_0)
+            })
+        }
+        #[cfg(miri)]
+        parallel_split_rows(out, 4, 8, &|sub_out, row_start| {
+            with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
+                dispatch_q8_0_gemv(sub_out, sub_view, q8_0)
+            })
+        })
+    };
+
     match weights.quant() {
         QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K => {
             if let Some(scratch_scope) = scope {
                 let q8_k = quantize_row_q8_k_in_scope(input, scratch_scope)?;
-                return parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
-                    with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
-                        dispatch_q8_k_gemv(sub_out, sub_view, q8_k)
-                    })
-                });
+                return dispatch_k(q8_k, output);
             }
             let blocks = cols / Q8_K_BLOCK_ELEMENTS;
             if blocks <= MAX_STACK_Q8_K_BLOCKS {
                 let mut stack = [BlockQ8K::ZERO; MAX_STACK_Q8_K_BLOCKS];
                 let q8_k = &mut stack[..blocks];
                 quantize_row_q8_k(input, q8_k)?;
-                return parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
-                    with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
-                        dispatch_q8_k_gemv(sub_out, sub_view, q8_k)
-                    })
-                });
+                return dispatch_k(q8_k, output);
             }
             let mut heap = vec![BlockQ8K::ZERO; blocks];
             quantize_row_q8_k(input, &mut heap)?;
-            parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
-                with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
-                    dispatch_q8_k_gemv(sub_out, sub_view, &heap)
-                })
-            })
+            dispatch_k(&heap, output)
         }
         QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0 => {
             if let Some(scratch_scope) = scope {
                 let q8_0 = quantize_row_q8_0_in_scope(input, scratch_scope)?;
-                return parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
-                    with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
-                        dispatch_q8_0_gemv(sub_out, sub_view, q8_0)
-                    })
-                });
+                return dispatch_0(q8_0, output);
             }
             let blocks = cols / Q8_0_BLOCK_ELEMENTS;
             if blocks <= MAX_STACK_Q8_0_BLOCKS {
                 let mut stack = [BlockQ8_0::ZERO; MAX_STACK_Q8_0_BLOCKS];
                 let q8_0 = &mut stack[..blocks];
                 quantize_row_q8_0_f32(input, q8_0)?;
-                return parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
-                    with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
-                        dispatch_q8_0_gemv(sub_out, sub_view, q8_0)
-                    })
-                });
+                return dispatch_0(q8_0, output);
             }
             let mut heap = vec![BlockQ8_0::ZERO; blocks];
             quantize_row_q8_0_f32(input, &mut heap)?;
+            dispatch_0(&heap, output)
+        }
+        QuantType::F16 | QuantType::BF16 => {
+            #[cfg(not(miri))]
+            {
+                with_2d_rows_view(weights, 0, output.len(), cols, |view| {
+                    dispatch_unquant_or_f32_gemv(output, view, cols, input)
+                })
+            }
+            #[cfg(miri)]
             parallel_split_rows(output, 4, 8, &|sub_out, row_start| {
                 with_2d_rows_view(weights, row_start, sub_out.len(), cols, |sub_view| {
-                    dispatch_q8_0_gemv(sub_out, sub_view, &heap)
+                    dispatch_unquant_or_f32_gemv(sub_out, sub_view, cols, input)
                 })
             })
         }
@@ -1077,6 +1177,18 @@ fn dispatch_q8_0_gemv(
     weights: &TensorView<'_>,
     q8_0: &[BlockQ8_0],
 ) -> Result<(), K3Error> {
+    #[cfg(not(miri))]
+    return match weights.quant() {
+        QuantType::Q4_0 => gemv_q4_0_q8_0(output, weights, q8_0),
+        QuantType::Q5_0 => gemv_q5_0_q8_0(output, weights, q8_0),
+        QuantType::Q8_0 => gemv_q8_0_q8_0(output, weights, q8_0),
+        other => Err(K3Error::unsupported_tensor_quant(
+            "phi3",
+            weights.name(),
+            other,
+        )),
+    };
+    #[cfg(miri)]
     match weights.quant() {
         QuantType::Q4_0 => gemv_q4_0_q8_0_4x(output, weights, q8_0),
         QuantType::Q5_0 => gemv_q5_0_q8_0_4x(output, weights, q8_0),

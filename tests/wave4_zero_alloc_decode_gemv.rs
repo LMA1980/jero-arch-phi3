@@ -569,74 +569,87 @@ fn check_authentic_decode_zero_alloc_steady_state() {
     .expect("kv geometry");
     let kv_len = kv_geom.required_f32_len().expect("kv len");
 
-    for use_repack_cache in [false, true] {
-        let mut scratch = ScratchWorkspace::new(needed).expect("scratch");
-        let mut logits = vec![0.0_f32; recipe.vocab_size];
-        let mut kv = vec![0.0_f32; kv_len];
-        let mut ctx = ExecutionContext::new(&[], max_seq, &mut logits, &mut kv)
-            .expect("ctx")
-            .with_kv_geometry(kv_geom)
-            .expect("geom")
-            .with_scratch(&mut scratch);
+    for workers in [1_usize, 4_usize] {
+        let pool = build_warmed_pool(workers);
+        for use_repack_cache in [false, true] {
+            let mut scratch = ScratchWorkspace::new(needed).expect("scratch");
+            let mut logits = vec![0.0_f32; recipe.vocab_size];
+            let mut kv = vec![0.0_f32; kv_len];
+            pool.install(|| {
+                let mut ctx = ExecutionContext::new(&[], max_seq, &mut logits, &mut kv)
+                    .expect("ctx")
+                    .with_kv_geometry(kv_geom)
+                    .expect("geom")
+                    .with_scratch(&mut scratch);
 
-        // Warmup token initializes global/layer repack caches & caches one-time TLS state.
-        ctx.prepare_decode(5).expect("prep warmup");
-        if use_repack_cache {
-            recipe
-                .decode_step_with_repack(&mut ctx, &weights, &repack_cache)
-                .expect("warmup repack decode");
-        } else {
-            recipe
-                .decode_step(&mut ctx, &weights)
-                .expect("warmup decode");
-        }
-
-        for step in 1..4_usize {
-            ctx.prepare_decode(u32::try_from((step * 19) % recipe.vocab_size).unwrap_or(0))
-                .expect("prep step");
-            let (res, bytes, count) = measure_allocs(|| {
+                ctx.prepare_decode(5).expect("prep warmup");
                 if use_repack_cache {
-                    recipe.decode_step_with_repack(&mut ctx, &weights, &repack_cache)
+                    recipe
+                        .decode_step_with_repack(&mut ctx, &weights, &repack_cache)
+                        .expect("warmup repack decode");
                 } else {
-                    recipe.decode_step(&mut ctx, &weights)
+                    recipe
+                        .decode_step(&mut ctx, &weights)
+                        .expect("warmup decode");
+                }
+
+                for step in 1..4_usize {
+                    ctx.prepare_decode(u32::try_from((step * 19) % recipe.vocab_size).unwrap_or(0))
+                        .expect("prep step");
+                    let (res, bytes, count) = measure_allocs_in_pool(&pool, || {
+                        if use_repack_cache {
+                            recipe.decode_step_with_repack(&mut ctx, &weights, &repack_cache)
+                        } else {
+                            recipe.decode_step(&mut ctx, &weights)
+                        }
+                    });
+                    res.expect("steady-state decode");
+                    assert_eq!(
+                        bytes, 0,
+                        "steady-state decode allocated {bytes} heap bytes (workers={workers}, repack_cache={use_repack_cache}, step={step})"
+                    );
+                    assert_eq!(count, 0);
+                    assert_eq!(ctx.scratch().expect("scratch").used_bytes(), 0);
                 }
             });
-            res.expect("steady-state decode");
-            assert_eq!(
-                bytes, 0,
-                "steady-state decode allocated {bytes} heap bytes (repack_cache={use_repack_cache}, step={step})"
-            );
-            assert_eq!(count, 0);
-            assert_eq!(ctx.scratch().expect("scratch").used_bytes(), 0);
         }
     }
 
-    let pool = build_warmed_pool(4);
-    let mut scratch = ScratchWorkspace::new(needed).expect("scratch");
-    let mut logits = vec![0.0_f32; recipe.vocab_size];
-    let mut kv = vec![0.0_f32; kv_len];
-    pool.install(|| {
-        let mut ctx = ExecutionContext::new(&[], max_seq, &mut logits, &mut kv)
-            .expect("ctx")
-            .with_kv_geometry(kv_geom)
-            .expect("geom")
-            .with_scratch(&mut scratch);
-        ctx.prepare_decode(5).expect("prep pool warmup");
-        recipe
-            .decode_step_with_repack(&mut ctx, &weights, &repack_cache)
-            .expect("pool warmup repack decode");
-        ctx.prepare_decode(17).expect("prep pool steady-state");
-        let (res, bytes, count) = measure_allocs_in_pool(&pool, || {
-            recipe.decode_step_with_repack(&mut ctx, &weights, &repack_cache)
-        });
-        res.expect("pool steady-state repack decode");
+    let fb_pool = build_warmed_pool(4);
+    fb_pool.install(|| {
+        check_fallback_scratch_decode_zero_alloc(&recipe, &weights, kv_geom, kv_len, max_seq);
+    });
+}
+
+fn check_fallback_scratch_decode_zero_alloc(
+    recipe: &Phi3Recipe,
+    weights: &OwnedWeightsView<'_>,
+    kv_geom: KvGeometry,
+    kv_len: usize,
+    max_seq: usize,
+) {
+    let mut fb_logits = vec![0.0_f32; recipe.vocab_size];
+    let mut fb_kv = vec![0.0_f32; kv_len];
+    let mut fb_ctx = ExecutionContext::new(&[], max_seq, &mut fb_logits, &mut fb_kv)
+        .expect("fb ctx")
+        .with_kv_geometry(kv_geom)
+        .expect("fb geom");
+    fb_ctx.prepare_decode(5).expect("fb prep warmup");
+    recipe
+        .decode_step(&mut fb_ctx, weights)
+        .expect("fb warmup decode");
+    for step in 1..4_usize {
+        fb_ctx
+            .prepare_decode(u32::try_from((step * 19) % recipe.vocab_size).unwrap_or(0))
+            .expect("fb prep step");
+        let (res, bytes, count) = measure_allocs(|| recipe.decode_step(&mut fb_ctx, weights));
+        res.expect("fb steady-state decode");
         assert_eq!(
             bytes, 0,
-            "parallel repack decode allocated {bytes} heap bytes"
+            "fallback-scratch direct decode allocated {bytes} heap bytes at step={step}"
         );
         assert_eq!(count, 0);
-        assert_eq!(ctx.scratch().expect("scratch").used_bytes(), 0);
-    });
+    }
 }
 
 fn check_deterministic_1_4_8_worker_decode_parity() {

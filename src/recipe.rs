@@ -5,6 +5,8 @@
 //! partial/full `NeoX` `LongRoPE` (`short_factor`, `long_factor`, `attn_factor`), layer-major
 //! `0..=pos` [`KvCacheView`] causal GQA attention, and tied/untied LM head projection.
 
+use std::cell::RefCell;
+
 use jero_core::{
     ArchRecipe, ExecutionContext, GgufArray, GgufFile, GgufValue, K3Error, KvCacheView, KvGeometry,
     ModelMetadata, ModelWeights, QuantType, ScratchScope, ScratchWorkspace, StopCriteria,
@@ -14,15 +16,17 @@ use jero_core::{
 use jero_kernels_rvv::{QuantizedActQ8, QuantizedActQ8View, RopeType, apply_rope_with_cos_sin};
 
 #[cfg(feature = "with-kernels")]
-use crate::quant::{SharedQ8Input, project_matvec_shared_q8};
+use crate::quant::{SharedQ8Input, project_matvec_in_scope, project_matvec_shared_q8};
 use crate::quant::{
     decode_1d_norm_into, dequantize_row_to_f32, dot_product_f32, gqa_attention_with_scratch_f32,
     gqa_prefill_causal_f32, project_lm_head_parallel, project_matvec, resolve_2d_dims,
     rmsnorm_batch_f32, rmsnorm_f32, swiglu_layer_f32, with_2d_rows_view,
 };
-#[cfg(feature = "with-kernels")]
-use crate::repack::get_or_repack_layer;
 use crate::repack::{Phi3LayerDescriptor, Phi3LayerRepack, Phi3ModelRepack};
+
+thread_local! {
+    static TL_FALLBACK_DECODE_SCRATCH: RefCell<Option<ScratchWorkspace>> = const { RefCell::new(None) };
+}
 
 /// Canonical padded vocabulary size for `Phi-3` / `Phi-3.5-mini` models (`32,064`).
 pub const PHI35_PADDED_VOCAB_SIZE: usize = 32_064;
@@ -442,12 +446,20 @@ impl Phi3Recipe {
 
         let scaling_type =
             lookup_phi_kv(gguf, arch, "rope.scaling.type").and_then(GgufValue::as_str);
-        let short_opt = lookup_phi_kv(gguf, arch, "rope.scaling.short_factor")
+        let kv_short = lookup_phi_kv(gguf, arch, "rope.scaling.short_factor")
             .map(|v| extract_positive_f32_vec(arch, "rope.scaling.short_factor", v))
             .transpose()?;
-        let long_opt = lookup_phi_kv(gguf, arch, "rope.scaling.long_factor")
+        let kv_long = lookup_phi_kv(gguf, arch, "rope.scaling.long_factor")
             .map(|v| extract_positive_f32_vec(arch, "rope.scaling.long_factor", v))
             .transpose()?;
+        let short_opt = match kv_short {
+            Some(v) => Some(v),
+            None => extract_f32_factor_tensor(gguf, arch, "rope_factors_short.weight")?,
+        };
+        let long_opt = match kv_long {
+            Some(v) => Some(v),
+            None => extract_f32_factor_tensor(gguf, arch, "rope_factors_long.weight")?,
+        };
 
         let is_longrope =
             scaling_type == Some("longrope") || short_opt.is_some() || long_opt.is_some();
@@ -455,11 +467,13 @@ impl Phi3Recipe {
         if is_longrope {
             let short_factor = short_opt.ok_or_else(|| K3Error::CapabilityMismatch {
                 architecture: arch.to_owned(),
-                reason: "LongRoPE scaling requires rope.scaling.short_factor".to_owned(),
+                reason: "LongRoPE scaling requires rope.scaling.short_factor or rope_factors_short.weight".to_owned(),
             })?;
             let long_factor = long_opt.ok_or_else(|| K3Error::CapabilityMismatch {
                 architecture: arch.to_owned(),
-                reason: "LongRoPE scaling requires rope.scaling.long_factor".to_owned(),
+                reason:
+                    "LongRoPE scaling requires rope.scaling.long_factor or rope_factors_long.weight"
+                        .to_owned(),
             })?;
 
             let expected_len = recipe.effective_rotary_dim() / 2;
@@ -744,22 +758,8 @@ impl Phi3Recipe {
         for layer in 0..self.num_layers {
             if synthetic_mode {
                 self.forward_synthetic_layer(layer, abs_pos, kv_view, workspace)?;
-            } else if let Some(lr) = repack_cache.and_then(|cache| cache.layer(layer)) {
-                self.forward_authentic_layer(
-                    layer,
-                    abs_pos,
-                    weights,
-                    Some(lr),
-                    kv_view,
-                    workspace,
-                )?;
             } else {
-                #[cfg(feature = "with-kernels")]
-                let cached_layer = get_or_repack_layer(self, layer, weights)?;
-                #[cfg(feature = "with-kernels")]
-                let layer_repack = Some(cached_layer.as_ref());
-                #[cfg(not(feature = "with-kernels"))]
-                let layer_repack = None;
+                let layer_repack = repack_cache.and_then(|cache| cache.layer(layer));
                 self.forward_authentic_layer(
                     layer,
                     abs_pos,
@@ -950,6 +950,14 @@ impl Phi3Recipe {
             }
         } else {
             let o_view = weights.tensor(desc.attn_output())?;
+            #[cfg(feature = "with-kernels")]
+            project_matvec_in_scope(
+                workspace.proj_hidden,
+                &o_view,
+                workspace.attn_out,
+                Some(workspace.scope),
+            )?;
+            #[cfg(not(feature = "with-kernels"))]
             project_matvec(workspace.proj_hidden, &o_view, workspace.attn_out)?;
         }
         add_residual_in_place(workspace.hidden, workspace.proj_hidden);
@@ -1006,6 +1014,14 @@ impl Phi3Recipe {
             }
         } else {
             let down_view = weights.tensor(desc.ffn_down())?;
+            #[cfg(feature = "with-kernels")]
+            project_matvec_in_scope(
+                workspace.proj_hidden,
+                &down_view,
+                workspace.ffn_act,
+                Some(workspace.scope),
+            )?;
+            #[cfg(not(feature = "with-kernels"))]
             project_matvec(workspace.proj_hidden, &down_view, workspace.ffn_act)?;
         }
         add_residual_in_place(workspace.hidden, workspace.proj_hidden);
@@ -2041,10 +2057,223 @@ impl Phi3Recipe {
         Ok(())
     }
 
-    #[cfg(not(feature = "with-kernels"))]
     #[allow(
         clippy::too_many_arguments,
-        reason = "portable scalar prefill fallback passes weights and bounds explicitly"
+        reason = "direct prefill layer routes M<4 to Q8 decode kernels and M>=4 to batched matmul without 8x16 repack"
+    )]
+    fn forward_direct_prefill_layer(
+        &self,
+        layer: usize,
+        weights: &dyn ModelWeights,
+        m: usize,
+        start_pos: usize,
+        end_pos: usize,
+        kv_view: &mut KvCacheView<'_>,
+        ws: &mut BatchPrefillWorkspace,
+    ) -> Result<(), K3Error> {
+        #[cfg(all(feature = "with-kernels", not(miri)))]
+        if m >= 4 {
+            return self.forward_batched_quant_prefill_layer(
+                layer, weights, m, start_pos, end_pos, kv_view, ws,
+            );
+        }
+        self.forward_scalar_prefill_layer(layer, weights, m, start_pos, end_pos, kv_view, ws)
+    }
+
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "batched direct prefill layer runs matmul_quant_parallel over zero-copy slices"
+    )]
+    fn forward_batched_quant_prefill_layer(
+        &self,
+        layer: usize,
+        weights: &dyn ModelWeights,
+        m: usize,
+        start_pos: usize,
+        end_pos: usize,
+        kv_view: &mut KvCacheView<'_>,
+        ws: &mut BatchPrefillWorkspace,
+    ) -> Result<(), K3Error> {
+        let desc = Phi3LayerDescriptor::for_layer(layer);
+        self.forward_batched_quant_attn_stage(
+            layer, &desc, weights, m, start_pos, end_pos, kv_view, ws,
+        )?;
+        self.forward_batched_quant_mlp_stage(&desc, weights, m, ws)
+    }
+
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "batched attention stage passes descriptor, KV cache, and workspace explicitly"
+    )]
+    fn forward_batched_quant_attn_stage(
+        &self,
+        layer: usize,
+        desc: &Phi3LayerDescriptor,
+        weights: &dyn ModelWeights,
+        m: usize,
+        start_pos: usize,
+        end_pos: usize,
+        kv_view: &mut KvCacheView<'_>,
+        ws: &mut BatchPrefillWorkspace,
+    ) -> Result<(), K3Error> {
+        let hidden = self.hidden_dim;
+        let total_q = self.n_heads_q * self.head_dim;
+        let total_kv = self.n_heads_kv * self.head_dim;
+
+        let attn_norm_view = weights.tensor(desc.attn_norm())?;
+        decode_1d_norm_into(&attn_norm_view, hidden, &mut ws.single_normed)?;
+        rmsnorm_batch_f32(
+            &mut ws.normed,
+            &ws.hidden,
+            &ws.single_normed,
+            m,
+            hidden,
+            self.rms_eps,
+        )?;
+        let normed = &ws.normed[..m * hidden];
+
+        if let Ok(qkv_view) = weights.tensor(desc.attn_qkv()) {
+            let (rows, _) = resolve_2d_dims(&qkv_view, hidden)?;
+            let expected_rows = total_q + 2 * total_kv;
+            if rows != expected_rows {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: desc.attn_qkv().to_owned(),
+                    offset: qkv_view.offset(),
+                    byte_len: qkv_view.byte_len(),
+                    buffer_len: qkv_view.as_bytes().len(),
+                    reason: format!(
+                        "fused attn_qkv rows {rows} != expected total_q + 2*total_kv ({expected_rows})"
+                    ),
+                });
+            }
+            for (row_start, row_count, dst) in [
+                (0_usize, total_q, &mut ws.q[..m * total_q]),
+                (total_q, total_kv, &mut ws.k[..m * total_kv]),
+                (total_q + total_kv, total_kv, &mut ws.v[..m * total_kv]),
+            ] {
+                with_2d_rows_view(&qkv_view, row_start, row_count, hidden, |sub| {
+                    project_batched_tensor(dst, sub, normed, m, row_count, hidden)
+                })?;
+            }
+        } else {
+            let q_v = weights.tensor(desc.attn_q())?;
+            let k_v = weights.tensor(desc.attn_k())?;
+            let v_v = weights.tensor(desc.attn_v())?;
+            project_batched_tensor(&mut ws.q[..m * total_q], &q_v, normed, m, total_q, hidden)?;
+            project_batched_tensor(&mut ws.k[..m * total_kv], &k_v, normed, m, total_kv, hidden)?;
+            project_batched_tensor(&mut ws.v[..m * total_kv], &v_v, normed, m, total_kv, hidden)?;
+        }
+
+        self.apply_rope_batch(&mut ws.q, &mut ws.k, m, start_pos, &mut ws.cos, &mut ws.sin)?;
+        append_and_attend_layer_batch(self, layer, m, start_pos, end_pos, kv_view, ws)?;
+
+        let o_view = weights.tensor(desc.attn_output())?;
+        project_batched_tensor(
+            &mut ws.proj_hidden[..m * hidden],
+            &o_view,
+            &ws.attn_out[..m * total_q],
+            m,
+            hidden,
+            total_q,
+        )?;
+        add_residual_in_place(&mut ws.hidden, &ws.proj_hidden);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    fn forward_batched_quant_mlp_stage(
+        &self,
+        desc: &Phi3LayerDescriptor,
+        weights: &dyn ModelWeights,
+        m: usize,
+        ws: &mut BatchPrefillWorkspace,
+    ) -> Result<(), K3Error> {
+        let hidden = self.hidden_dim;
+        let ffn_dim = self.ffn_dim;
+
+        load_ffn_norm_into(desc, hidden, weights, &mut ws.single_normed)?;
+        rmsnorm_batch_f32(
+            &mut ws.normed,
+            &ws.hidden,
+            &ws.single_normed,
+            m,
+            hidden,
+            self.rms_eps,
+        )?;
+        let ffn_normed = &ws.normed[..m * hidden];
+        let up_view = weights.tensor(desc.ffn_up())?;
+        let (up_rows, _) = resolve_2d_dims(&up_view, hidden)?;
+        if up_rows == 2 * ffn_dim {
+            with_2d_rows_view(&up_view, 0, ffn_dim, hidden, |g_sub| {
+                project_batched_tensor(
+                    &mut ws.gate[..m * ffn_dim],
+                    g_sub,
+                    ffn_normed,
+                    m,
+                    ffn_dim,
+                    hidden,
+                )
+            })?;
+            with_2d_rows_view(&up_view, ffn_dim, ffn_dim, hidden, |u_sub| {
+                project_batched_tensor(
+                    &mut ws.up[..m * ffn_dim],
+                    u_sub,
+                    ffn_normed,
+                    m,
+                    ffn_dim,
+                    hidden,
+                )
+            })?;
+        } else if up_rows == ffn_dim {
+            let gate_view = weights.tensor(desc.ffn_gate())?;
+            project_batched_tensor(
+                &mut ws.gate[..m * ffn_dim],
+                &gate_view,
+                ffn_normed,
+                m,
+                ffn_dim,
+                hidden,
+            )?;
+            project_batched_tensor(
+                &mut ws.up[..m * ffn_dim],
+                &up_view,
+                ffn_normed,
+                m,
+                ffn_dim,
+                hidden,
+            )?;
+        } else {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: desc.ffn_up().to_owned(),
+                offset: up_view.offset(),
+                byte_len: up_view.byte_len(),
+                buffer_len: up_view.as_bytes().len(),
+                reason: format!(
+                    "ffn_up rows {up_rows} matches neither fused 2*ffn_dim ({}) nor unfused ffn_dim ({ffn_dim})",
+                    2 * ffn_dim
+                ),
+            });
+        }
+        swiglu_layer_f32(&mut ws.ffn_act, &ws.gate, &ws.up)?;
+
+        let down_view = weights.tensor(desc.ffn_down())?;
+        project_batched_tensor(
+            &mut ws.proj_hidden[..m * hidden],
+            &down_view,
+            &ws.ffn_act[..m * ffn_dim],
+            m,
+            hidden,
+            ffn_dim,
+        )?;
+        add_residual_in_place(&mut ws.hidden, &ws.proj_hidden);
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "per-token direct/scalar prefill fallback passes weights and bounds explicitly"
     )]
     fn forward_scalar_prefill_layer(
         &self,
@@ -2160,20 +2389,9 @@ impl Phi3Recipe {
                     })?;
                 self.forward_repacked_prefill_layer(layer, lr, m, start_pos, end_pos, kv_view, ws)?;
             } else {
-                #[cfg(feature = "with-kernels")]
-                {
-                    let lr = get_or_repack_layer(self, layer, weights)?;
-                    self.forward_repacked_prefill_layer(
-                        layer, &lr, m, start_pos, end_pos, kv_view, ws,
-                    )?;
-                }
-                #[cfg(not(feature = "with-kernels"))]
-                {
-                    let _ = self;
-                    self.forward_scalar_prefill_layer(
-                        layer, weights, m, start_pos, end_pos, kv_view, ws,
-                    )?;
-                }
+                self.forward_direct_prefill_layer(
+                    layer, weights, m, start_pos, end_pos, kv_view, ws,
+                )?;
             }
         }
         Ok(())
@@ -2297,16 +2515,28 @@ impl Phi3Recipe {
                     scratch,
                 )?;
             } else {
-                let mut fallback = ScratchWorkspace::new(required_scratch)?;
-                self.decode_step_with_scratch_inner(
-                    token_id,
-                    abs_pos,
-                    weights,
-                    repack_cache,
-                    &mut kv_view,
-                    logits_buf,
-                    &mut fallback,
-                )?;
+                TL_FALLBACK_DECODE_SCRATCH.with(|cell| -> Result<(), K3Error> {
+                    let mut guard = cell.borrow_mut();
+                    let needs_alloc = guard
+                        .as_ref()
+                        .is_none_or(|ws| ws.capacity_bytes() < required_scratch);
+                    if needs_alloc {
+                        *guard = Some(ScratchWorkspace::new(required_scratch)?);
+                    }
+                    let fallback = guard
+                        .as_mut()
+                        .expect("thread-local scratch initialized above");
+                    fallback.reset();
+                    self.decode_step_with_scratch_inner(
+                        token_id,
+                        abs_pos,
+                        weights,
+                        repack_cache,
+                        &mut kv_view,
+                        logits_buf,
+                        fallback,
+                    )
+                })?;
             }
         }
         ctx.advance_position(1)?;
@@ -2406,6 +2636,87 @@ fn extract_positive_f32_vec(
         });
     }
     Ok(factors)
+}
+
+fn extract_f32_factor_tensor(
+    gguf: &GgufFile<'_>,
+    arch: &str,
+    tensor_name: &str,
+) -> Result<Option<Vec<f32>>, K3Error> {
+    if gguf.metadata().find_tensor(tensor_name).is_none() {
+        return Ok(None);
+    }
+    let tensor = gguf.tensor(tensor_name)?;
+    if tensor.quant() != QuantType::F32 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason: format!(
+                "{tensor_name} must use F32 storage, got {:?}",
+                tensor.quant()
+            ),
+        });
+    }
+    let count = tensor.num_elements();
+    let req_bytes = count
+        .checked_mul(4)
+        .ok_or_else(|| K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason: format!("{tensor_name} element count overflow"),
+        })?;
+    let raw = tensor.as_bytes();
+    if count == 0 || raw.len() < req_bytes {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: tensor.offset(),
+            byte_len: req_bytes,
+            buffer_len: raw.len(),
+            reason: format!("{tensor_name} payload shorter than expected {req_bytes} bytes"),
+        });
+    }
+    let mut factors = Vec::with_capacity(count);
+    for chunk in raw[..req_bytes].chunks_exact(4) {
+        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !f.is_finite() || f <= 0.0 {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: arch.to_owned(),
+                reason: format!("{tensor_name} contains non-finite or non-positive factor {f}"),
+            });
+        }
+        factors.push(f);
+    }
+    Ok(Some(factors))
+}
+
+#[cfg(all(feature = "with-kernels", not(miri)))]
+fn project_batched_tensor(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+    m: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<(), K3Error> {
+    if weights.quant() != QuantType::F32 {
+        let (w_rows, _) = resolve_2d_dims(weights, cols)?;
+        if w_rows != rows {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: weights.name().to_owned(),
+                offset: weights.offset(),
+                byte_len: weights.byte_len(),
+                buffer_len: weights.as_bytes().len(),
+                reason: format!("weight matrix rows {w_rows} != expected {rows}"),
+            });
+        }
+        return jero_kernels_rvv::matmul_quant_parallel(out, weights, input, m);
+    }
+    for t in 0..m {
+        project_matvec(
+            &mut out[t * rows..(t + 1) * rows],
+            weights,
+            &input[t * cols..(t + 1) * cols],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "with-kernels"))]

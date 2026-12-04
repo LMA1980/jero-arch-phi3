@@ -7,12 +7,8 @@
 //! row-contiguous byte slices before calling `jero_kernels_rvv::RepackedWeight::from_tensor` ensures
 //! every logical projection owns dedicated tiles starting cleanly at tile `0`.
 
-#[cfg(feature = "with-kernels")]
-use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
-#[cfg(feature = "with-kernels")]
-use std::sync::{Arc, OnceLock, RwLock};
 
 use jero_core::{ArchRecipe, K3Error, ModelWeights, QuantType, TensorView};
 
@@ -208,23 +204,6 @@ impl Phi3LayerDescriptor {
     #[must_use]
     pub const fn ffn_down(&self) -> &str {
         self.ffn_down.as_str()
-    }
-
-    #[cfg(feature = "with-kernels")]
-    const fn all_keys(&self) -> [&str; 11] {
-        [
-            self.attn_norm(),
-            self.ffn_norm(),
-            self.post_attention_norm(),
-            self.attn_qkv(),
-            self.attn_q(),
-            self.attn_k(),
-            self.attn_v(),
-            self.attn_output(),
-            self.ffn_up(),
-            self.ffn_gate(),
-            self.ffn_down(),
-        ]
     }
 }
 
@@ -1238,143 +1217,4 @@ fn split_layer_mlp_up(
         hidden,
     )?;
     Ok((wgate, wup))
-}
-
-#[cfg(feature = "with-kernels")]
-const MAX_CACHED_LAYER_REPACKS: usize = 128;
-
-#[cfg(feature = "with-kernels")]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct LayerRepackKey {
-    architecture: &'static str,
-    layer: usize,
-    hidden_dim: usize,
-    q_dim: usize,
-    kv_dim: usize,
-    ffn_dim: usize,
-    digest: u64,
-}
-
-#[cfg(feature = "with-kernels")]
-#[inline]
-fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
-    for &b in bytes {
-        *hash ^= u64::from(b);
-        *hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-}
-
-#[cfg(feature = "with-kernels")]
-fn hash_tensor_view(hash: &mut u64, view: &TensorView<'_>) {
-    fnv1a_update(hash, view.name().as_bytes());
-    fnv1a_update(hash, &[quant_tag(view.quant())]);
-    for &dim in view.shape() {
-        fnv1a_update(hash, &dim.to_le_bytes());
-    }
-    let raw = view.as_bytes();
-    fnv1a_update(hash, &raw.len().to_le_bytes());
-    if raw.len() <= 8192 {
-        fnv1a_update(hash, raw);
-    } else {
-        fnv1a_update(hash, &(raw.as_ptr() as usize).to_le_bytes());
-        let sample = 64_usize.min(raw.len());
-        let step = (raw.len() / 16).max(sample);
-        let mut off = 0_usize;
-        while off + sample <= raw.len() {
-            fnv1a_update(hash, &raw[off..off + sample]);
-            off += step;
-        }
-        fnv1a_update(hash, &raw[raw.len() - sample..]);
-    }
-}
-
-#[cfg(feature = "with-kernels")]
-const fn quant_tag(q: QuantType) -> u8 {
-    match q {
-        QuantType::F32 => 0,
-        QuantType::F16 => 1,
-        QuantType::BF16 => 2,
-        QuantType::Q4_0 => 3,
-        QuantType::Q4_1 => 4,
-        QuantType::Q5_0 => 5,
-        QuantType::Q5_1 => 6,
-        QuantType::Q8_0 => 7,
-        QuantType::Q8_1 => 8,
-        QuantType::Q2_K => 9,
-        QuantType::Q3_K => 10,
-        QuantType::Q4_K_M => 11,
-        QuantType::Q5_K => 12,
-        QuantType::Q6_K => 13,
-        QuantType::IQ4_NL => 14,
-        QuantType::MXFP4 => 15,
-        QuantType::TQ1_0 => 16,
-        QuantType::TQ2_0 => 17,
-        QuantType::I2_S => 18,
-    }
-}
-
-#[cfg(feature = "with-kernels")]
-fn compute_layer_repack_key(
-    recipe: &Phi3Recipe,
-    layer: usize,
-    weights: &dyn ModelWeights,
-) -> LayerRepackKey {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    if weights.contains_tensor("token_embd.weight")
-        && let Ok(embd) = weights.tensor("token_embd.weight")
-    {
-        fnv1a_update(
-            &mut hash,
-            &(embd.as_bytes().as_ptr() as usize).to_le_bytes(),
-        );
-        fnv1a_update(&mut hash, &embd.as_bytes().len().to_le_bytes());
-    }
-    let desc = Phi3LayerDescriptor::for_layer(layer);
-    for key in desc.all_keys() {
-        if weights.contains_tensor(key)
-            && let Ok(view) = weights.tensor(key)
-        {
-            fnv1a_update(&mut hash, key.as_bytes());
-            hash_tensor_view(&mut hash, &view);
-        }
-    }
-    LayerRepackKey {
-        architecture: recipe.architecture_id(),
-        layer,
-        hidden_dim: recipe.hidden_dim,
-        q_dim: recipe.n_heads_q * recipe.head_dim,
-        kv_dim: recipe.n_heads_kv * recipe.head_dim,
-        ffn_dim: recipe.ffn_dim,
-        digest: hash,
-    }
-}
-
-#[cfg(feature = "with-kernels")]
-fn global_layer_repack_cache() -> &'static RwLock<HashMap<LayerRepackKey, Arc<Phi3LayerRepack>>> {
-    static CACHE: OnceLock<RwLock<HashMap<LayerRepackKey, Arc<Phi3LayerRepack>>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// Retrieves an ABA-safe cached [`Phi3LayerRepack`] for `layer` or pre-splits and caches it on
-/// first prefill access.
-#[cfg(feature = "with-kernels")]
-pub(crate) fn get_or_repack_layer(
-    recipe: &Phi3Recipe,
-    layer: usize,
-    weights: &dyn ModelWeights,
-) -> Result<Arc<Phi3LayerRepack>, K3Error> {
-    let key = compute_layer_repack_key(recipe, layer, weights);
-    if let Ok(guard) = global_layer_repack_cache().read()
-        && let Some(cached) = guard.get(&key)
-    {
-        return Ok(Arc::clone(cached));
-    }
-    let built = Arc::new(Phi3LayerRepack::from_weights(recipe, layer, weights)?);
-    if let Ok(mut guard) = global_layer_repack_cache().write() {
-        if guard.len() >= MAX_CACHED_LAYER_REPACKS {
-            guard.clear();
-        }
-        guard.insert(key, Arc::clone(&built));
-    }
-    Ok(built)
 }
