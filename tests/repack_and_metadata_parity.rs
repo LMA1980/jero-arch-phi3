@@ -906,3 +906,72 @@ fn test_full_scale_phi4_14b_vocab_and_stop_contracts() {
         Some(StopReason::EosToken(100_265))
     );
 }
+
+#[test]
+fn test_stage2_batched_m4_direct_prefill_and_decode_cosine_parity() {
+    const HIDDEN: usize = 256;
+    const HEADS_Q: usize = 40;
+    const HEADS_KV: usize = 10;
+    const HEAD_DIM: usize = 8;
+    const Q_DIM: usize = HEADS_Q * HEAD_DIM;
+    const KV_DIM: usize = HEADS_KV * HEAD_DIM;
+    const FFN_DIM: usize = 256;
+    const VOCAB: usize = 16;
+
+    let mut recipe = Phi3Recipe::new_phi4();
+    recipe.num_layers = 2;
+    recipe.hidden_dim = HIDDEN;
+    recipe.ffn_dim = FFN_DIM;
+    recipe.n_heads_q = HEADS_Q;
+    recipe.n_heads_kv = HEADS_KV;
+    recipe.head_dim = HEAD_DIM;
+    recipe.rotary_dim = Some(HEAD_DIM);
+    recipe.vocab_size = VOCAB;
+    recipe.rope_scaling = RopeScalingConfig::Linear { factor: 1.5 };
+
+    let bufs = build_mixed_quant_2layer_specs(HIDDEN, Q_DIM, KV_DIM, FFN_DIM, VOCAB);
+    let views: Vec<(String, TensorView<'_>)> = bufs
+        .iter()
+        .map(|(name, quant, shape, raw)| {
+            (
+                name.clone(),
+                TensorView::from_bytes(name, *quant, shape, 0, raw).expect("view"),
+            )
+        })
+        .collect();
+    let weights = BenchWeights { tensors: views };
+    let cache = recipe.build_repack_cache(&weights).expect("repack cache");
+
+    // M = 4 tokens routes direct prefill through batched `matmul_quant_parallel` (`m >= 4`).
+    let prompt = [1_u32, 4, 7, 11];
+    let mut logits_direct = [0.0_f32; VOCAB];
+    let mut kv_direct = vec![0.0_f32; 2 * 12 * KV_DIM * 2];
+    let mut ctx_d =
+        ExecutionContext::new(&prompt, 12, &mut logits_direct, &mut kv_direct).expect("d");
+    recipe
+        .prefill_step(&mut ctx_d, &weights)
+        .expect("d batched prefill");
+
+    let mut logits_repack = [0.0_f32; VOCAB];
+    let mut kv_repack = vec![0.0_f32; 2 * 12 * KV_DIM * 2];
+    let mut ctx_r =
+        ExecutionContext::new(&prompt, 12, &mut logits_repack, &mut kv_repack).expect("r");
+    recipe
+        .prefill_step_with_repack(&mut ctx_r, &weights, &cache)
+        .expect("r batched prefill");
+
+    let prefill_cos = cosine_sim(ctx_r.logits(), ctx_d.logits());
+    assert!(prefill_cos > 0.999, "M=4 prefill cosine={prefill_cos}");
+    assert_eq!(argmax_idx(ctx_r.logits()), argmax_idx(ctx_d.logits()));
+
+    ctx_d.prepare_decode(5).expect("d prep decode");
+    recipe.decode_step(&mut ctx_d, &weights).expect("d decode");
+    ctx_r.prepare_decode(5).expect("r prep decode");
+    recipe
+        .decode_step_with_repack(&mut ctx_r, &weights, &cache)
+        .expect("r decode");
+
+    let decode_cos = cosine_sim(&logits_repack, &logits_direct);
+    assert!(decode_cos > 0.999, "post-M4 decode cosine={decode_cos}");
+    assert_eq!(argmax_idx(&logits_repack), argmax_idx(&logits_direct));
+}

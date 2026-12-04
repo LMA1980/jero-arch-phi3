@@ -544,10 +544,10 @@ mod tests {
                 (q8_ref - ref_dot).abs() <= bound,
                 "{label} Q8 quantization delta exceeded bound: q8_ref={q8_ref} ref={ref_dot} bound={bound}"
             );
-            #[cfg(all(target_arch = "riscv64", not(miri)))]
+            #[cfg(not(miri))]
             {
-                // On native `riscv64 +v`, quantized `project_matvec` paths quantize `x` on
-                // the fly to `BlockQ8_0` / `BlockQ8K` before executing RVV integer dot kernels.
+                // With `with-kernels` outside Miri, quantized `project_matvec` paths quantize `x`
+                // on the fly to `BlockQ8_0` / `BlockQ8K` before executing RVV integer dot kernels.
                 let q8_tol = 1e-4_f32.max(1e-5_f32 * q8_ref.abs());
                 assert!(
                     (proj - q8_ref).abs() < q8_tol,
@@ -1777,6 +1777,113 @@ mod tests {
         split.gemv_parallel(&mut out_par, &x).expect("par gemv");
         for i in 0..GEMV_ROWS {
             assert_eq!(out_seq[i].to_bits(), out_par[i].to_bits());
+        }
+    }
+
+    #[test]
+    fn test_from_gguf_hydrates_rope_factor_tensors_without_kv_arrays() {
+        const FACTOR_LEN: usize = 48;
+        let kvs = [
+            ("phi3.block_count", GgufValue::Uint32(1)),
+            ("phi3.embedding_length", GgufValue::Uint32(384)),
+            ("phi3.feed_forward_length", GgufValue::Uint32(1024)),
+            ("phi3.attention.head_count", GgufValue::Uint32(4)),
+            ("phi3.attention.head_count_kv", GgufValue::Uint32(4)),
+            ("phi3.attention.key_length", GgufValue::Uint32(96)),
+            (
+                "phi3.rope.scaling.original_context_length",
+                GgufValue::Uint32(4096),
+            ),
+        ];
+        let mut raw = create_synthetic_gguf_v3_with_kvs(
+            "phi3",
+            32,
+            &kvs,
+            &[
+                ("rope_factors_short.weight", QuantType::F32, &[FACTOR_LEN]),
+                ("rope_factors_long.weight", QuantType::F32, &[FACTOR_LEN]),
+            ],
+        );
+        let (short_off, long_off) = {
+            let g = GgufFile::parse(&raw).expect("parse gguf");
+            let base = raw.as_ptr() as usize;
+            let s = g.tensor("rope_factors_short.weight").expect("short view");
+            let l = g.tensor("rope_factors_long.weight").expect("long view");
+            (
+                s.as_bytes().as_ptr() as usize - base,
+                l.as_bytes().as_ptr() as usize - base,
+            )
+        };
+        // Zero-valued factor tensor bytes must fail closed for positive LongRoPE factor validation.
+        for i in 0..FACTOR_LEN {
+            raw[short_off + i * 4..short_off + (i + 1) * 4].copy_from_slice(&0.0_f32.to_le_bytes());
+        }
+        let zero_gguf = GgufFile::parse(&raw).expect("parse zero tensor gguf");
+        assert!(Phi3Recipe::from_gguf(&zero_gguf).is_err());
+
+        for i in 0..FACTOR_LEN {
+            raw[short_off + i * 4..short_off + (i + 1) * 4]
+                .copy_from_slice(&1.25_f32.to_le_bytes());
+            raw[long_off + i * 4..long_off + (i + 1) * 4].copy_from_slice(&2.50_f32.to_le_bytes());
+        }
+        let gguf = GgufFile::parse(&raw).expect("parse patched gguf");
+        let recipe = Phi3Recipe::from_gguf(&gguf).expect("hydrate from factor tensors");
+        let short_factors = recipe.active_rope_factors(4096).expect("short factors");
+        let long_factors = recipe.active_rope_factors(4097).expect("long factors");
+        assert_eq!(short_factors.len(), FACTOR_LEN);
+        assert_eq!(long_factors.len(), FACTOR_LEN);
+        assert!((short_factors[0] - 1.25).abs() < 1e-6);
+        assert!((long_factors[0] - 2.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_stage2_direct_m1_gemv_single_projection_cosine_ge_0_9999() {
+        const ROWS: usize = 16;
+        const COLS: usize = 256;
+        let x: Vec<f32> = (0..COLS)
+            .map(|i| pattern_f32(i, 1, 0, 13, 6.0, 0.125))
+            .collect();
+        let rows_f32: Vec<Vec<f32>> = (0..ROWS)
+            .map(|r| {
+                (0..COLS)
+                    .map(|c| pattern_f32(r * 7 + c, 1, 0, 11, 5.0, 0.25))
+                    .collect()
+            })
+            .collect();
+        let ref_out: Vec<f32> = rows_f32
+            .iter()
+            .map(|row| row.iter().zip(&x).map(|(&w, &xi)| w * xi).sum())
+            .collect();
+
+        let quants = [QuantType::F16, QuantType::BF16, QuantType::Q8_0];
+        for quant in quants {
+            let mut raw = Vec::new();
+            match quant {
+                QuantType::F16 => {
+                    for r in &rows_f32 {
+                        raw.extend_from_slice(&encode_f16_bytes(r));
+                    }
+                }
+                QuantType::BF16 => {
+                    for r in &rows_f32 {
+                        raw.extend_from_slice(&encode_bf16_bytes(r));
+                    }
+                }
+                QuantType::Q8_0 => raw = encode_q8_0_rows(&rows_f32),
+                _ => unreachable!(),
+            }
+            let view =
+                TensorView::from_bytes("direct_proj", quant, &[COLS, ROWS], 0, &raw).expect("view");
+            let mut actual = vec![0.0_f32; ROWS];
+            quant::project_matvec(&mut actual, &view, &x).expect("matvec");
+            let dot: f32 = actual.iter().zip(&ref_out).map(|(&a, &b)| a * b).sum();
+            let na = actual.iter().map(|&a| a * a).sum::<f32>().sqrt();
+            let nb = ref_out.iter().map(|&b| b * b).sum::<f32>().sqrt();
+            let cosine = dot / (na * nb);
+            assert!(
+                cosine >= 0.9999,
+                "{quant:?} single-projection cosine {cosine} < 0.9999"
+            );
         }
     }
 }
