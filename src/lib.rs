@@ -11,7 +11,7 @@ pub mod repack;
 
 pub use recipe::{
     PHI4_14B_VOCAB_SIZE, PHI4_MINI_VOCAB_SIZE, PHI35_PADDED_VOCAB_SIZE, Phi3Recipe, PhiChatDialect,
-    PhiStopMetadata, RopeScalingConfig,
+    PhiStopMetadata, RopeScalingConfig, cached_norm_count, norm_cache_hits,
 };
 pub use repack::{
     Phi3LayerDescriptor, Phi3LayerRepack, Phi3ModelRepack, Phi3RepackCache, Phi3SplitMatrix,
@@ -247,6 +247,22 @@ mod tests {
         assert!(recipe.supports_quant(QuantType::F32));
         assert!(recipe.supports_quant(QuantType::F16));
         assert!(recipe.supports_quant(QuantType::BF16));
+        for iq in [
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ2_S,
+            QuantType::IQ1_S,
+            QuantType::IQ1_M,
+            QuantType::IQ3_XXS,
+            QuantType::IQ3_S,
+            QuantType::IQ4_XS,
+        ] {
+            assert!(recipe.supports_quant(iq), "expected {iq:?} supported");
+            assert!(
+                quant::quant_block_geometry(iq).is_some(),
+                "expected quant_block_geometry for {iq:?}"
+            );
+        }
         assert!(!recipe.supports_quant(QuantType::IQ4_NL));
         assert!(!recipe.supports_quant(QuantType::Q2_K));
         assert_eq!(recipe.original_max_position_embeddings, 4096);
@@ -1884,6 +1900,256 @@ mod tests {
                 cosine >= 0.9999,
                 "{quant:?} single-projection cosine {cosine} < 0.9999"
             );
+        }
+    }
+
+    #[test]
+    fn test_phi3_longrope_key_variants_hydrate_from_gguf() {
+        let short = vec![1.25_f32; 4];
+        let long = vec![2.50_f32; 4];
+        let kvs = vec![
+            ("phi4.block_count", GgufValue::Uint32(1)),
+            ("phi4.embedding_length", GgufValue::Uint32(32)),
+            ("phi4.feed_forward_length", GgufValue::Uint32(64)),
+            ("phi4.attention.head_count", GgufValue::Uint32(4)),
+            ("phi4.attention.head_count_kv", GgufValue::Uint32(2)),
+            ("phi4.rope.dimension_count", GgufValue::Uint32(8)),
+            ("phi4.rope.scaling.type", GgufValue::String("longrope")),
+            (
+                "phi4.rope.scaling.original_max_position_embeddings",
+                GgufValue::Uint32(8192),
+            ),
+            (
+                "phi4.rope.scaling.longrope_short_factor",
+                GgufValue::Array(GgufArray::Float32(short.clone())),
+            ),
+            (
+                "phi4.rope.scaling.longrope_long_factor",
+                GgufValue::Array(GgufArray::Float32(long.clone())),
+            ),
+        ];
+        let raw = create_synthetic_gguf_v3_with_kvs("phi4", 1, &kvs, &[]);
+        let gguf = GgufFile::parse(&raw).expect("parse phi4 gguf");
+        let recipe = Phi3Recipe::from_gguf(&gguf).expect("hydrate longrope variants");
+        assert_eq!(recipe.original_max_position_embeddings, 8192);
+        assert_eq!(
+            recipe.rope_scaling,
+            RopeScalingConfig::LongRope {
+                short_factor: short,
+                long_factor: long,
+                original_max_position_embeddings: 8192,
+            }
+        );
+    }
+
+    struct OwnedPhi4Weights {
+        entries: Vec<(String, Vec<usize>, Vec<u8>)>,
+    }
+
+    impl ModelWeights for OwnedPhi4Weights {
+        fn tensor(&self, name: &str) -> Result<TensorView<'_>, K3Error> {
+            self.entries
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .map(|(n, shape, bytes)| TensorView::from_bytes(n, QuantType::F32, shape, 0, bytes))
+                .transpose()?
+                .ok_or_else(|| K3Error::TensorBoundsError {
+                    tensor_name: name.to_owned(),
+                    offset: 0,
+                    byte_len: 0,
+                    buffer_len: 0,
+                    reason: "tensor not found in owned test weights".to_owned(),
+                })
+        }
+
+        fn tensor_count(&self) -> usize {
+            self.entries.len()
+        }
+
+        fn total_weight_bytes(&self) -> usize {
+            self.entries.iter().map(|(_, _, b)| b.len()).sum()
+        }
+    }
+
+    fn build_phi4_mini_weights(hidden: usize, ffn_dim: usize, vocab: usize) -> OwnedPhi4Weights {
+        let make_f32_bytes = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * cols * 4);
+            for idx in 0..(rows * cols) {
+                let v = pattern_f32(idx, 1, seed, 17, 8.0, 0.03);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        let mut norm_bytes = Vec::with_capacity(hidden * 4);
+        for i in 0..hidden {
+            #[expect(clippy::cast_precision_loss, reason = "bounded index")]
+            let v = 0.8 + (i as f32) * 0.01;
+            norm_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut entries = vec![
+            (
+                "token_embd.weight".to_owned(),
+                vec![hidden, vocab],
+                make_f32_bytes(vocab, hidden, 1),
+            ),
+            (
+                "output.weight".to_owned(),
+                vec![hidden, vocab],
+                make_f32_bytes(vocab, hidden, 2),
+            ),
+            (
+                "output_norm.weight".to_owned(),
+                vec![hidden],
+                norm_bytes.clone(),
+            ),
+        ];
+        for l in 0..2 {
+            let seed_base = 3 + l * 4;
+            entries.push((
+                format!("blk.{l}.attn_norm.weight"),
+                vec![hidden],
+                norm_bytes.clone(),
+            ));
+            entries.push((
+                format!("blk.{l}.attn_qkv.weight"),
+                vec![hidden, 64],
+                make_f32_bytes(64, hidden, seed_base),
+            ));
+            entries.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![32, hidden],
+                make_f32_bytes(hidden, 32, seed_base + 1),
+            ));
+            entries.push((
+                format!("blk.{l}.ffn_norm.weight"),
+                vec![hidden],
+                norm_bytes.clone(),
+            ));
+            entries.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![hidden, 2 * ffn_dim],
+                make_f32_bytes(2 * ffn_dim, hidden, seed_base + 2),
+            ));
+            entries.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![ffn_dim, hidden],
+                make_f32_bytes(hidden, ffn_dim, seed_base + 3),
+            ));
+        }
+        OwnedPhi4Weights { entries }
+    }
+
+    #[test]
+    fn test_phi4_mini_multi_repeat_determinism_and_norm_cache_regression() {
+        let hidden = 32_usize;
+        let ffn_dim = 64_usize;
+        let vocab = 16_usize;
+        let n_ctx = 64_usize;
+        let recipe = Phi3Recipe {
+            architecture: "phi3",
+            num_layers: 2,
+            hidden_dim: hidden,
+            ffn_dim,
+            n_heads_q: 4,
+            n_heads_kv: 2,
+            head_dim: 8,
+            rotary_dim: Some(8),
+            vocab_size: vocab,
+            rms_eps: 1e-5,
+            rope_theta: 10_000.0,
+            rope_attn_factor: 1.0,
+            original_max_position_embeddings: 4096,
+            rope_scaling: RopeScalingConfig::None,
+            sliding_window: None,
+        };
+        let weights = build_phi4_mini_weights(hidden, ffn_dim, vocab);
+
+        let hits_before = norm_cache_hits();
+        let mut run_logits = Vec::new();
+        for _repeat in 0..2 {
+            let mut kv = vec![0.0_f32; 2 * 2 * n_ctx * 16];
+            let mut logits = vec![0.0_f32; vocab];
+            let mut ctx =
+                ExecutionContext::new(&[1, 3, 5, 7], n_ctx, &mut logits, &mut kv).unwrap();
+            recipe
+                .prefill_step(&mut ctx, &weights)
+                .expect("phi4 prefill");
+            let prefill_out = ctx.logits().to_vec();
+            ctx.prepare_decode(9).unwrap();
+            recipe.decode_step(&mut ctx, &weights).expect("phi4 decode");
+            let decode_out = ctx.logits().to_vec();
+            assert!(prefill_out.iter().all(|v| v.is_finite()));
+            assert!(decode_out.iter().all(|v| v.is_finite()));
+            run_logits.push((prefill_out, decode_out));
+        }
+
+        assert!(
+            norm_cache_hits() > hits_before,
+            "OnceLock 1D norm cache must hit across steps/repeats"
+        );
+        for (i, (&a, &b)) in run_logits[0].0.iter().zip(&run_logits[1].0).enumerate() {
+            if cfg!(miri) {
+                assert!((a - b).abs() < 1e-4, "prefill logit {i}: {a} vs {b}");
+            } else {
+                assert_eq!(a.to_bits(), b.to_bits(), "prefill logit {i}: {a} vs {b}");
+            }
+        }
+        for (i, (&a, &b)) in run_logits[0].1.iter().zip(&run_logits[1].1).enumerate() {
+            if cfg!(miri) {
+                assert!((a - b).abs() < 1e-4, "decode logit {i}: {a} vs {b}");
+            } else {
+                assert_eq!(a.to_bits(), b.to_bits(), "decode logit {i}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[cfg(feature = "with-kernels")]
+    #[test]
+    fn test_phi3_iq_quants_split_matrix_and_prequant_batch() {
+        let cols = 256_usize;
+        let rows = 8_usize;
+        let m = 4_usize;
+        let input: Vec<f32> = (0..m * cols)
+            .map(|i| pattern_f32(i, 1, 0, 19, 9.0, 0.04))
+            .collect();
+
+        for iq in [
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ2_S,
+            QuantType::IQ1_S,
+            QuantType::IQ1_M,
+            QuantType::IQ3_XXS,
+            QuantType::IQ3_S,
+            QuantType::IQ4_XS,
+        ] {
+            let blk_bytes = iq.block_bytes();
+            let mut raw = vec![0_u8; rows * blk_bytes];
+            for (idx, byte) in raw.iter_mut().enumerate() {
+                #[expect(clippy::cast_possible_truncation, reason = "bounded safe byte pattern")]
+                {
+                    *byte = ((idx * 17 + 7) & 0x3F) as u8;
+                }
+            }
+            let shape = [cols, rows];
+            let view = TensorView::from_bytes("iq.split", iq, &shape, 0, &raw).unwrap();
+            let mat =
+                Phi3SplitMatrix::from_tensor(&view, rows, cols).expect("pack IQ split matrix");
+            let mut batch_out = vec![0.0_f32; m * rows];
+            mat.gemm(&mut batch_out, &input, m).expect("IQ gemm");
+            assert!(
+                batch_out.iter().all(|v| v.is_finite()),
+                "{iq:?} non-finite gemm"
+            );
+
+            let mut matvec_out = vec![0.0_f32; rows];
+            mat.gemv(&mut matvec_out, &input[..cols]).expect("IQ gemv");
+            for (r, (&g, &b)) in matvec_out.iter().zip(&batch_out[..rows]).enumerate() {
+                assert!(
+                    g.is_finite() && (g - b).abs() < 1.0e-3,
+                    "{iq:?} row {r} gemv={g} vs gemm={b}"
+                );
+            }
         }
     }
 }

@@ -12,11 +12,12 @@ use jero_kernels_rvv::{
     Q4_0_BLOCK_ELEMENTS, Q4_K_M_BLOCK_BYTES, Q4_K_M_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES,
     Q5_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES,
     Q8_0_BLOCK_ELEMENTS, Q8_K_BLOCK_ELEMENTS, VectorKernel,
-    bf16_to_f32_finite_fast as bf16_to_f32_finite, dequantize_token_row,
-    f16_to_f32_finite_fast as f16_to_f32_finite, gemv_q4_k_q8_k, gemv_q5_k_q8_k, gemv_q6_k_q8_k,
-    gqa_causal_attention_prefill_f32, gqa_causal_attention_with_scratch_f32, quantize_row_q8_0_f32,
-    quantize_row_q8_0_in_scope, quantize_row_q8_k, quantize_row_q8_k_in_scope, swiglu_f32,
-    vec_dot_bf16, vec_dot_f16,
+    bf16_to_f32_finite_fast as bf16_to_f32_finite, dequantize_row_bytes, dequantize_token_row,
+    f16_to_f32_finite_fast as f16_to_f32_finite, gemv_iq1_m_q8_k, gemv_iq1_s_q8_k, gemv_iq2_s_q8_k,
+    gemv_iq2_xs_q8_k, gemv_iq2_xxs_q8_k, gemv_iq3_s_q8_k, gemv_iq3_xxs_q8_k, gemv_iq4_xs_q8_k,
+    gemv_q4_k_q8_k, gemv_q5_k_q8_k, gemv_q6_k_q8_k, gqa_causal_attention_prefill_f32,
+    gqa_causal_attention_with_scratch_f32, quantize_row_q8_0_f32, quantize_row_q8_0_in_scope,
+    quantize_row_q8_k, quantize_row_q8_k_in_scope, swiglu_f32, vec_dot_bf16, vec_dot_f16,
 };
 #[cfg(all(feature = "with-kernels", not(miri)))]
 use jero_kernels_rvv::{
@@ -115,6 +116,14 @@ pub(crate) const fn quant_block_geometry(quant: QuantType) -> Option<(usize, usi
         QuantType::Q4_K_M => Some((Q4_K_M_BLOCK_ELEMENTS, Q4_K_M_BLOCK_BYTES)),
         QuantType::Q5_K => Some((Q5_K_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES)),
         QuantType::Q6_K => Some((Q6_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES)),
+        QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => Some((quant.block_elements(), quant.block_bytes())),
         _ => None,
     }
 }
@@ -904,6 +913,14 @@ pub(crate) fn project_matvec_in_scope(
                     | QuantType::Q4_K_M
                     | QuantType::Q5_K
                     | QuantType::Q6_K
+                    | QuantType::IQ2_XXS
+                    | QuantType::IQ2_XS
+                    | QuantType::IQ2_S
+                    | QuantType::IQ1_S
+                    | QuantType::IQ1_M
+                    | QuantType::IQ3_XXS
+                    | QuantType::IQ3_S
+                    | QuantType::IQ4_XS
             )
         {
             return project_lm_head_q8_parallel(output, weights, cols, input, scope);
@@ -972,6 +989,26 @@ fn project_matvec_kernels(
         QuantType::F16 => vec_dot_f16(output, weights, input),
         QuantType::BF16 => vec_dot_bf16(output, weights, input),
         QuantType::F32 => dot_unquantized_rows(output, weights, output.len(), cols, input),
+        QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => {
+            let quant = weights.quant();
+            let blk_elems = quant.block_elements();
+            let row_bytes = (cols / blk_elems) * quant.block_bytes();
+            let raw = weights.as_bytes();
+            let mut row_buf = vec![0.0_f32; cols];
+            for (r, slot) in output.iter_mut().enumerate() {
+                let slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                dequantize_row_bytes(quant, slice, cols, &mut row_buf)?;
+                *slot = BaselineKernel::new().dot_product_f32(&row_buf, input);
+            }
+            Ok(())
+        }
         other => Err(K3Error::unsupported_tensor_quant(
             "phi3",
             weights.name(),
@@ -1003,7 +1040,17 @@ pub(crate) fn project_matvec_shared_q8(
         });
     }
     match weights.quant() {
-        QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K => {
+        QuantType::Q4_K_M
+        | QuantType::Q5_K
+        | QuantType::Q6_K
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => {
             shared.ensure_q8_k()?;
             let q8_k = shared.q8_k_slice();
             #[cfg(not(miri))]
@@ -1099,7 +1146,17 @@ fn project_lm_head_q8_parallel(
     };
 
     match weights.quant() {
-        QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K => {
+        QuantType::Q4_K_M
+        | QuantType::Q5_K
+        | QuantType::Q6_K
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => {
             if let Some(scratch_scope) = scope {
                 let q8_k = quantize_row_q8_k_in_scope(input, scratch_scope)?;
                 return dispatch_k(q8_k, output);
@@ -1163,6 +1220,14 @@ fn dispatch_q8_k_gemv(
         QuantType::Q4_K_M => gemv_q4_k_q8_k(output, weights, q8_k),
         QuantType::Q5_K => gemv_q5_k_q8_k(output, weights, q8_k),
         QuantType::Q6_K => gemv_q6_k_q8_k(output, weights, q8_k),
+        QuantType::IQ2_XXS => gemv_iq2_xxs_q8_k(output, weights, q8_k),
+        QuantType::IQ2_XS => gemv_iq2_xs_q8_k(output, weights, q8_k),
+        QuantType::IQ2_S => gemv_iq2_s_q8_k(output, weights, q8_k),
+        QuantType::IQ1_S => gemv_iq1_s_q8_k(output, weights, q8_k),
+        QuantType::IQ1_M => gemv_iq1_m_q8_k(output, weights, q8_k),
+        QuantType::IQ3_XXS => gemv_iq3_xxs_q8_k(output, weights, q8_k),
+        QuantType::IQ3_S => gemv_iq3_s_q8_k(output, weights, q8_k),
+        QuantType::IQ4_XS => gemv_iq4_xs_q8_k(output, weights, q8_k),
         other => Err(K3Error::unsupported_tensor_quant(
             "phi3",
             weights.name(),
@@ -1212,6 +1277,26 @@ fn dispatch_unquant_or_f32_gemv(
         QuantType::F16 => vec_dot_f16(output, weights, input),
         QuantType::BF16 => vec_dot_bf16(output, weights, input),
         QuantType::F32 => dot_unquantized_rows(output, weights, output.len(), cols, input),
+        QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => {
+            let quant = weights.quant();
+            let blk_elems = quant.block_elements();
+            let row_bytes = (cols / blk_elems) * quant.block_bytes();
+            let raw = weights.as_bytes();
+            let mut row_buf = vec![0.0_f32; cols];
+            for (r, slot) in output.iter_mut().enumerate() {
+                let slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                dequantize_row_bytes(quant, slice, cols, &mut row_buf)?;
+                *slot = BaselineKernel::new().dot_product_f32(&row_buf, input);
+            }
+            Ok(())
+        }
         other => Err(K3Error::unsupported_tensor_quant(
             "phi3",
             weights.name(),
