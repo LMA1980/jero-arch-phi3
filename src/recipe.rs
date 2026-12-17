@@ -673,6 +673,8 @@ impl Phi3Recipe {
     }
 
     fn fill_long_rope_cos_sin(&self, abs_pos: usize, cos_out: &mut [f32], sin_out: &mut [f32]) {
+        type Phi3InvFreqEntry = ((usize, u32, u32, bool, u64), Vec<f32>);
+
         let rotary_dim = self.effective_rotary_dim();
         let half = rotary_dim / 2;
         if half == 0 {
@@ -689,15 +691,49 @@ impl Phi3Recipe {
         #[expect(clippy::cast_precision_loss, reason = "sequence position fits in f32")]
         let pos_f32 = abs_pos as f32;
 
-        for i in 0..half {
-            let ext = factors.map_or(linear_factor, |f| f[i]);
-            #[expect(clippy::cast_precision_loss, reason = "pair index fits in f32")]
-            let exponent = (2.0_f32 * (i as f32)) / rot_f32;
-            let inv_freq = 1.0_f32 / (self.rope_theta.powf(exponent) * ext);
-            let (sin_a, cos_a) = (pos_f32 * inv_freq).sin_cos();
-            cos_out[i] = cos_a * attn_scale;
-            sin_out[i] = sin_a * attn_scale;
+        let mut fp = 0xcbf2_9ce4_8422_2325_u64;
+        if let Some(fs) = factors {
+            for &v in fs {
+                fp ^= u64::from(v.to_bits());
+                fp = fp.wrapping_mul(0x0100_0000_01b3);
+            }
         }
+        let key = (
+            rotary_dim,
+            self.rope_theta.to_bits(),
+            linear_factor.to_bits(),
+            factors.is_some(),
+            fp,
+        );
+
+        thread_local! {
+            static PHI3_INV_FREQ_CACHE: RefCell<Option<Phi3InvFreqEntry>> =
+                const { RefCell::new(None) };
+        }
+
+        PHI3_INV_FREQ_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let needs_build = !matches!(
+                cache.as_ref(),
+                Some((k, v)) if *k == key && v.len() == half
+            );
+            if needs_build {
+                let mut inv = Vec::with_capacity(half);
+                for i in 0..half {
+                    let ext = factors.map_or(linear_factor, |f| f[i]);
+                    #[expect(clippy::cast_precision_loss, reason = "pair index fits in f32")]
+                    let exponent = (2.0_f32 * (i as f32)) / rot_f32;
+                    inv.push(1.0_f32 / (self.rope_theta.powf(exponent) * ext));
+                }
+                *cache = Some((key, inv));
+            }
+            let inv_freqs = &cache.as_ref().expect("PHI3_INV_FREQ_CACHE populated").1;
+            for i in 0..half {
+                let (sin_a, cos_a) = (pos_f32 * inv_freqs[i]).sin_cos();
+                cos_out[i] = cos_a * attn_scale;
+                sin_out[i] = sin_a * attn_scale;
+            }
+        });
     }
 
     #[cfg_attr(
@@ -2228,7 +2264,7 @@ impl Phi3Recipe {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "direct prefill layer routes M<4 to Q8 decode kernels and M>=4 to batched matmul without 8x16 repack"
+        reason = "direct prefill layer routes M<2 to Q8 decode kernels and M>=2 to batched matmul without 8x16 repack"
     )]
     fn forward_direct_prefill_layer(
         &self,
@@ -2241,7 +2277,7 @@ impl Phi3Recipe {
         ws: &mut BatchPrefillWorkspace,
     ) -> Result<(), K3Error> {
         #[cfg(all(feature = "with-kernels", not(miri)))]
-        if m >= 4 {
+        if m >= 2 {
             return self.forward_batched_quant_prefill_layer(
                 layer, weights, m, start_pos, end_pos, kv_view, ws,
             );
