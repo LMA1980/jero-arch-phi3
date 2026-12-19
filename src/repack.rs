@@ -20,11 +20,13 @@ use jero_kernels_rvv::{
     gemm_repacked_rows, gemv_repacked_rows, gemv_repacked_view_rows,
 };
 
+#[cfg(feature = "with-kernels")]
+use crate::quant::{
+    SharedQ8Input, dequantize_row_to_f32, project_matvec_in_scope, project_matvec_shared_q8,
+};
 use crate::quant::{decode_1d_norm, parallel_split_rows, quant_row_bytes, resolve_2d_dims};
 #[cfg(not(feature = "with-kernels"))]
 use crate::quant::{dequantize_row_to_f32, project_matvec};
-#[cfg(feature = "with-kernels")]
-use crate::quant::{dequantize_row_to_f32, project_matvec_in_scope};
 use crate::recipe::Phi3Recipe;
 
 const LAYER_KEY_CAP: usize = 56;
@@ -231,10 +233,20 @@ enum SplitWeightStorage {
 
 #[cfg(feature = "with-kernels")]
 #[inline]
-const fn is_iq_streaming_quant(quant: QuantType) -> bool {
+const fn is_streaming_quant(quant: QuantType) -> bool {
     matches!(
         quant,
-        QuantType::IQ2_XXS
+        QuantType::Q4_0
+            | QuantType::Q4_1
+            | QuantType::Q5_0
+            | QuantType::Q5_1
+            | QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::Q4_K_M
+            | QuantType::Q5_K
+            | QuantType::Q6_K
+            | QuantType::IQ4_NL
+            | QuantType::IQ2_XXS
             | QuantType::IQ2_XS
             | QuantType::IQ2_S
             | QuantType::IQ1_S
@@ -371,7 +383,7 @@ impl Phi3SplitMatrix {
     ) -> Result<Self, K3Error> {
         #[cfg(feature = "with-kernels")]
         {
-            if is_iq_streaming_quant(sub_view.quant()) {
+            if is_streaming_quant(sub_view.quant()) {
                 return Ok(Self {
                     name,
                     storage: SplitWeightStorage::Raw {
@@ -530,6 +542,30 @@ impl Phi3SplitMatrix {
     #[must_use]
     pub(crate) const fn is_raw_storage(&self) -> bool {
         matches!(self.storage, SplitWeightStorage::Raw { .. })
+    }
+
+    #[cfg(feature = "with-kernels")]
+    pub(crate) fn gemv_raw_shared_q8(
+        &self,
+        out: &mut [f32],
+        shared: &mut SharedQ8Input<'_>,
+    ) -> Result<(), K3Error> {
+        match &self.storage {
+            SplitWeightStorage::Raw {
+                quant,
+                rows,
+                cols,
+                data,
+            } => {
+                let shape = [*cols, *rows];
+                let view = TensorView::from_bytes(&self.name, *quant, &shape, 0, data)?;
+                project_matvec_shared_q8(out, &view, shared)
+            }
+            SplitWeightStorage::Repacked(r) => {
+                let q_act = QuantizedActQ8::quantize_row(shared.input())?;
+                r.gemv(out, &q_act)
+            }
+        }
     }
 
     #[cfg(feature = "with-kernels")]
