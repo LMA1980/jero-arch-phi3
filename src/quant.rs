@@ -682,6 +682,10 @@ pub(crate) struct SharedQ8Input<'a> {
 
 #[cfg(feature = "with-kernels")]
 impl<'a> SharedQ8Input<'a> {
+    pub(crate) const fn input(&self) -> &'a [f32] {
+        self.input
+    }
+
     pub(crate) fn new(input: &'a [f32]) -> Self {
         Self {
             input,

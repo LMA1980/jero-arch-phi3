@@ -1520,25 +1520,24 @@ fn project_repacked_qkv(
         if has_repacked {
             let q_act =
                 QuantizedActQ8View::quantize_row_in_scope(workspace.normed, workspace.scope)?;
+            let mut shared = SharedQ8Input::new(workspace.normed);
             for (dst, mat) in [
                 (&mut *workspace.q, lr.wq()),
                 (&mut *workspace.k, lr.wk()),
                 (&mut *workspace.v, lr.wv()),
             ] {
                 if mat.is_raw_storage() {
-                    mat.gemv_raw_in_scope(dst, workspace.normed, Some(workspace.scope))?;
+                    mat.gemv_raw_shared_q8(dst, &mut shared)?;
                 } else {
                     mat.gemv_view_parallel(dst, &q_act)?;
                 }
             }
             return Ok(());
         }
-        lr.wq()
-            .gemv_raw_in_scope(workspace.q, workspace.normed, Some(workspace.scope))?;
-        lr.wk()
-            .gemv_raw_in_scope(workspace.k, workspace.normed, Some(workspace.scope))?;
-        lr.wv()
-            .gemv_raw_in_scope(workspace.v, workspace.normed, Some(workspace.scope))
+        let mut shared = SharedQ8Input::new(workspace.normed);
+        lr.wq().gemv_raw_shared_q8(workspace.q, &mut shared)?;
+        lr.wk().gemv_raw_shared_q8(workspace.k, &mut shared)?;
+        lr.wv().gemv_raw_shared_q8(workspace.v, &mut shared)
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -1558,22 +1557,22 @@ fn project_repacked_mlp_up(
         if has_repacked {
             let q_act =
                 QuantizedActQ8View::quantize_row_in_scope(workspace.normed, workspace.scope)?;
+            let mut shared = SharedQ8Input::new(workspace.normed);
             for (dst, mat) in [
                 (&mut *workspace.gate, lr.wgate()),
                 (&mut *workspace.up, lr.wup()),
             ] {
                 if mat.is_raw_storage() {
-                    mat.gemv_raw_in_scope(dst, workspace.normed, Some(workspace.scope))?;
+                    mat.gemv_raw_shared_q8(dst, &mut shared)?;
                 } else {
                     mat.gemv_view_parallel(dst, &q_act)?;
                 }
             }
             return Ok(());
         }
-        lr.wgate()
-            .gemv_raw_in_scope(workspace.gate, workspace.normed, Some(workspace.scope))?;
-        lr.wup()
-            .gemv_raw_in_scope(workspace.up, workspace.normed, Some(workspace.scope))
+        let mut shared = SharedQ8Input::new(workspace.normed);
+        lr.wgate().gemv_raw_shared_q8(workspace.gate, &mut shared)?;
+        lr.wup().gemv_raw_shared_q8(workspace.up, &mut shared)
     }
     #[cfg(not(feature = "with-kernels"))]
     {

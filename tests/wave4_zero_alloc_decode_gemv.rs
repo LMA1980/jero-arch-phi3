@@ -789,10 +789,29 @@ fn check_split_matrix_m1_parallel_parity() {
     let tv = TensorView::from_bytes("split_m1", QuantType::Q4_K_M, &[COLS, ROWS], 0, &w_bytes)
         .expect("tv");
     let mat = Phi3SplitMatrix::from_tensor(&tv, ROWS, COLS).expect("split matrix");
+    assert!(
+        mat.repacked().is_none(),
+        "Q4_K_M must stream compact raw bytes without i8 RepackedWeight expansion"
+    );
     let x: Vec<f32> = (0..COLS).map(|c| pattern_val(1, c, 3)).collect();
     let mut seq = vec![0.0_f32; ROWS];
     mat.gemv(&mut seq, &x).expect("seq gemv");
     let seq_bits: Vec<u32> = seq.iter().copied().map(f32::to_bits).collect();
+
+    #[cfg(feature = "with-kernels")]
+    let q8_mat = {
+        let q8_bytes = encode_matrix_fast(QuantType::Q8_0, COLS, ROWS, 78);
+        let q8_tv =
+            TensorView::from_bytes("split_m1_q8", QuantType::Q8_0, &[COLS, ROWS], 0, &q8_bytes)
+                .expect("q8 tv");
+        Phi3SplitMatrix::from_tensor(&q8_tv, ROWS, COLS).expect("q8 split matrix")
+    };
+    #[cfg(feature = "with-kernels")]
+    let q8_seq_bits: Vec<u32> = {
+        let mut q8_seq = vec![0.0_f32; ROWS];
+        q8_mat.gemv(&mut q8_seq, &x).expect("q8 seq gemv");
+        q8_seq.iter().copied().map(f32::to_bits).collect()
+    };
 
     for workers in [1_usize, 4_usize, 8_usize] {
         let pool = build_warmed_pool(workers);
@@ -818,7 +837,7 @@ fn check_split_matrix_m1_parallel_parity() {
                     let scope = act_scratch.scope();
                     let q_act =
                         jero_kernels_rvv::QuantizedActQ8View::quantize_row_in_scope(&x, &scope)?;
-                    mat.gemv_view_parallel(&mut par_view, &q_act)?;
+                    q8_mat.gemv_view_parallel(&mut par_view, &q_act)?;
                     Ok(())
                 })
                 .expect("warmup gemv_view_parallel");
@@ -829,7 +848,7 @@ fn check_split_matrix_m1_parallel_parity() {
                     let scope = act_scratch.scope();
                     let q_act =
                         jero_kernels_rvv::QuantizedActQ8View::quantize_row_in_scope(&x, &scope)?;
-                    mat.gemv_view_parallel(&mut par_view, &q_act)
+                    q8_mat.gemv_view_parallel(&mut par_view, &q_act)
                 });
                 view_res.expect("gemv_view_parallel");
                 assert_eq!(
@@ -840,7 +859,7 @@ fn check_split_matrix_m1_parallel_parity() {
             });
             let par_view_bits: Vec<u32> = par_view.iter().copied().map(f32::to_bits).collect();
             assert_eq!(
-                par_view_bits, seq_bits,
+                par_view_bits, q8_seq_bits,
                 "split M=1 gemv_view_parallel workers={workers} bit mismatch"
             );
             assert_eq!(act_scratch.used_bytes(), 0);
