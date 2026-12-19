@@ -12,15 +12,19 @@ use std::ops::Range;
 
 use jero_core::{ArchRecipe, K3Error, ModelWeights, QuantType, TensorView};
 
+#[cfg(all(feature = "with-kernels", not(miri)))]
+use jero_kernels_rvv::matmul_prequant_q8_parallel;
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    QuantizedActQ8, QuantizedActQ8View, RepackedWeight, gemm_repacked, gemm_repacked_rows,
-    gemv_repacked_rows, gemv_repacked_view_rows,
+    PreQuantizedInput, QuantizedActQ8, QuantizedActQ8View, RepackedWeight, gemm_repacked,
+    gemm_repacked_rows, gemv_repacked_rows, gemv_repacked_view_rows,
 };
 
 use crate::quant::{decode_1d_norm, parallel_split_rows, quant_row_bytes, resolve_2d_dims};
 #[cfg(not(feature = "with-kernels"))]
 use crate::quant::{dequantize_row_to_f32, project_matvec};
+#[cfg(feature = "with-kernels")]
+use crate::quant::{dequantize_row_to_f32, project_matvec_in_scope};
 use crate::recipe::Phi3Recipe;
 
 const LAYER_KEY_CAP: usize = 56;
@@ -213,14 +217,42 @@ pub const REPACK_TILE_ALIGNMENT_BYTES: usize = 128;
 /// Row count packed per hardware `8x16` matrix tile.
 pub const REPACK_TILE_ROWS: usize = 8;
 
-/// Independent row-sliced matrix backed by a `128-byte`-aligned `RepackedWeight` (when
-/// `with-kernels` is enabled) or a row-contiguous portable fallback buffer (under
-/// `--no-default-features`).
+#[cfg(feature = "with-kernels")]
+#[derive(Debug, Clone)]
+enum SplitWeightStorage {
+    Repacked(RepackedWeight),
+    Raw {
+        quant: QuantType,
+        rows: usize,
+        cols: usize,
+        data: Vec<u8>,
+    },
+}
+
+#[cfg(feature = "with-kernels")]
+#[inline]
+const fn is_iq_streaming_quant(quant: QuantType) -> bool {
+    matches!(
+        quant,
+        QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS
+    )
+}
+
+/// Independent row-sliced matrix backed by a `128-byte`-aligned `RepackedWeight` (or raw
+/// streaming payload for `IQ*` formats) when `with-kernels` is enabled, or a row-contiguous
+/// portable fallback buffer (under `--no-default-features`).
 #[derive(Debug, Clone)]
 pub struct Phi3SplitMatrix {
     name: String,
     #[cfg(feature = "with-kernels")]
-    repacked: RepackedWeight,
+    storage: SplitWeightStorage,
     #[cfg(not(feature = "with-kernels"))]
     quant: QuantType,
     #[cfg(not(feature = "with-kernels"))]
@@ -339,8 +371,22 @@ impl Phi3SplitMatrix {
     ) -> Result<Self, K3Error> {
         #[cfg(feature = "with-kernels")]
         {
+            if is_iq_streaming_quant(sub_view.quant()) {
+                return Ok(Self {
+                    name,
+                    storage: SplitWeightStorage::Raw {
+                        quant: sub_view.quant(),
+                        rows,
+                        cols,
+                        data: sub_view.as_bytes().to_vec(),
+                    },
+                });
+            }
             let repacked = RepackedWeight::from_tensor(sub_view, rows, cols)?;
-            Ok(Self { name, repacked })
+            Ok(Self {
+                name,
+                storage: SplitWeightStorage::Repacked(repacked),
+            })
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -372,7 +418,10 @@ impl Phi3SplitMatrix {
     pub fn rows(&self) -> usize {
         #[cfg(feature = "with-kernels")]
         {
-            self.repacked.rows()
+            match &self.storage {
+                SplitWeightStorage::Repacked(r) => r.rows(),
+                SplitWeightStorage::Raw { rows, .. } => *rows,
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -385,7 +434,10 @@ impl Phi3SplitMatrix {
     pub fn cols(&self) -> usize {
         #[cfg(feature = "with-kernels")]
         {
-            self.repacked.cols()
+            match &self.storage {
+                SplitWeightStorage::Repacked(r) => r.cols(),
+                SplitWeightStorage::Raw { cols, .. } => *cols,
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -398,7 +450,10 @@ impl Phi3SplitMatrix {
     pub fn quant(&self) -> QuantType {
         #[cfg(feature = "with-kernels")]
         {
-            self.repacked.quant()
+            match &self.storage {
+                SplitWeightStorage::Repacked(r) => r.quant(),
+                SplitWeightStorage::Raw { quant, .. } => *quant,
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -412,7 +467,10 @@ impl Phi3SplitMatrix {
     pub fn n_tiles(&self) -> usize {
         #[cfg(feature = "with-kernels")]
         {
-            self.repacked.n_tiles()
+            match &self.storage {
+                SplitWeightStorage::Repacked(r) => r.n_tiles(),
+                SplitWeightStorage::Raw { rows, .. } => rows.div_ceil(REPACK_TILE_ROWS),
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -428,7 +486,10 @@ impl Phi3SplitMatrix {
     pub fn aligned_bytes(&self) -> usize {
         #[cfg(feature = "with-kernels")]
         {
-            self.repacked.aligned_bytes()
+            match &self.storage {
+                SplitWeightStorage::Repacked(r) => r.aligned_bytes(),
+                SplitWeightStorage::Raw { data, .. } => data.len(),
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -437,12 +498,17 @@ impl Phi3SplitMatrix {
     }
 
     /// Returns the packed payload alignment modulus check (`true` when `128`-byte aligned under
-    /// `with-kernels`, or always `true` for the portable scalar fallback).
+    /// `with-kernels`, or always `true` for raw/portable storage).
     #[must_use]
     pub fn is_128_byte_aligned(&self) -> bool {
         #[cfg(feature = "with-kernels")]
         {
-            (self.repacked.payload_ptr() as usize) % REPACK_TILE_ALIGNMENT_BYTES == 0
+            match &self.storage {
+                SplitWeightStorage::Repacked(r) => {
+                    (r.payload_ptr() as usize) % REPACK_TILE_ALIGNMENT_BYTES == 0
+                }
+                SplitWeightStorage::Raw { .. } => true,
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -450,11 +516,88 @@ impl Phi3SplitMatrix {
         }
     }
 
-    /// Returns the underlying `jero_kernels_rvv::RepackedWeight` when `with-kernels` is enabled.
+    /// Returns the underlying `jero_kernels_rvv::RepackedWeight` when repacked storage is used.
     #[cfg(feature = "with-kernels")]
     #[must_use]
-    pub const fn repacked(&self) -> &RepackedWeight {
-        &self.repacked
+    pub const fn repacked(&self) -> Option<&RepackedWeight> {
+        match &self.storage {
+            SplitWeightStorage::Repacked(r) => Some(r),
+            SplitWeightStorage::Raw { .. } => None,
+        }
+    }
+
+    #[cfg(feature = "with-kernels")]
+    #[must_use]
+    pub(crate) const fn is_raw_storage(&self) -> bool {
+        matches!(self.storage, SplitWeightStorage::Raw { .. })
+    }
+
+    #[cfg(feature = "with-kernels")]
+    pub(crate) fn gemv_raw_in_scope(
+        &self,
+        out: &mut [f32],
+        input: &[f32],
+        scope: Option<&jero_core::ScratchScope<'_>>,
+    ) -> Result<(), K3Error> {
+        match &self.storage {
+            SplitWeightStorage::Raw {
+                quant,
+                rows,
+                cols,
+                data,
+            } => {
+                let shape = [*cols, *rows];
+                let view = TensorView::from_bytes(&self.name, *quant, &shape, 0, data)?;
+                project_matvec_in_scope(out, &view, input, scope)
+            }
+            SplitWeightStorage::Repacked(r) => {
+                if let Some(sc) = scope {
+                    let q_act = QuantizedActQ8View::quantize_row_in_scope(input, sc)?;
+                    gemv_repacked_view_rows(out, r, &q_act, 0..r.rows())
+                } else {
+                    let q_act = QuantizedActQ8::quantize_row(input)?;
+                    r.gemv(out, &q_act)
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "with-kernels")]
+    pub(crate) fn gemm_raw_with_prequant(
+        &self,
+        out: &mut [f32],
+        input: &[f32],
+        m: usize,
+        prequant: &mut PreQuantizedInput,
+    ) -> Result<(), K3Error> {
+        match &self.storage {
+            SplitWeightStorage::Raw {
+                quant,
+                rows,
+                cols,
+                data,
+            } => {
+                let shape = [*cols, *rows];
+                let view = TensorView::from_bytes(&self.name, *quant, &shape, 0, data)?;
+                #[cfg(not(miri))]
+                if m > 1 {
+                    return matmul_prequant_q8_parallel(out, &view, input, prequant, m);
+                }
+                #[cfg(miri)]
+                let _ = prequant;
+                for t in 0..m {
+                    let in_row = &input[t * *cols..(t + 1) * *cols];
+                    let out_row = &mut out[t * *rows..(t + 1) * *rows];
+                    project_matvec_in_scope(out_row, &view, in_row, None)?;
+                }
+                Ok(())
+            }
+            SplitWeightStorage::Repacked(r) => {
+                let mut q_act = QuantizedActQ8::new();
+                q_act.quantize_into(input, m, r.cols())?;
+                gemm_repacked(out, r, &q_act)
+            }
+        }
     }
 
     /// Dequantizes logical row `row` (`0..rows()`) into `out` (`cols()` elements).
@@ -465,7 +608,19 @@ impl Phi3SplitMatrix {
     pub fn dequantize_row(&self, row: usize, out: &mut [f32]) -> Result<(), K3Error> {
         #[cfg(feature = "with-kernels")]
         {
-            self.repacked.dequantize_row(row, out)
+            match &self.storage {
+                SplitWeightStorage::Repacked(r) => r.dequantize_row(row, out),
+                SplitWeightStorage::Raw {
+                    quant,
+                    rows,
+                    cols,
+                    data,
+                } => {
+                    let shape = [*cols, *rows];
+                    let view = TensorView::from_bytes(&self.name, *quant, &shape, 0, data)?;
+                    dequantize_row_to_f32(&view, row, *cols, out)
+                }
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -485,8 +640,13 @@ impl Phi3SplitMatrix {
     pub fn gemv(&self, out: &mut [f32], input: &[f32]) -> Result<(), K3Error> {
         #[cfg(feature = "with-kernels")]
         {
-            let q_act = QuantizedActQ8::quantize_row(input)?;
-            self.repacked.gemv(out, &q_act)
+            match &self.storage {
+                SplitWeightStorage::Repacked(r) => {
+                    let q_act = QuantizedActQ8::quantize_row(input)?;
+                    r.gemv(out, &q_act)
+                }
+                SplitWeightStorage::Raw { .. } => self.gemv_raw_in_scope(out, input, None),
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -503,7 +663,13 @@ impl Phi3SplitMatrix {
     /// Returns [`K3Error::TensorBoundsError`] if dimensions mismatch.
     #[cfg(feature = "with-kernels")]
     pub fn gemv_quantized(&self, out: &mut [f32], q_act: &QuantizedActQ8) -> Result<(), K3Error> {
-        self.repacked.gemv(out, q_act)
+        match &self.storage {
+            SplitWeightStorage::Repacked(r) => r.gemv(out, q_act),
+            SplitWeightStorage::Raw { quant, .. } => Err(K3Error::CapabilityMismatch {
+                architecture: "phi3".to_owned(),
+                reason: format!("streaming IQ format {quant:?} requires gemv_raw_in_scope"),
+            }),
+        }
     }
 
     /// Computes row-sliced single-token GEMV (`[1, cols] x [row_range, cols]^T -> [row_range.len()]`)
@@ -519,7 +685,13 @@ impl Phi3SplitMatrix {
         q_act: &QuantizedActQ8,
         row_range: Range<usize>,
     ) -> Result<(), K3Error> {
-        gemv_repacked_rows(out, &self.repacked, q_act, row_range)
+        match &self.storage {
+            SplitWeightStorage::Repacked(r) => gemv_repacked_rows(out, r, q_act, row_range),
+            SplitWeightStorage::Raw { quant, .. } => Err(K3Error::CapabilityMismatch {
+                architecture: "phi3".to_owned(),
+                reason: format!("streaming IQ format {quant:?} requires gemv_raw_in_scope"),
+            }),
+        }
     }
 
     /// Computes row-sliced single-token GEMV (`out = self[row_range] * input`) with either
@@ -535,8 +707,50 @@ impl Phi3SplitMatrix {
     ) -> Result<(), K3Error> {
         #[cfg(feature = "with-kernels")]
         {
-            let q_act = QuantizedActQ8::quantize_row(input)?;
-            gemv_repacked_rows(out, &self.repacked, &q_act, row_range)
+            match &self.storage {
+                SplitWeightStorage::Repacked(r) => {
+                    let q_act = QuantizedActQ8::quantize_row(input)?;
+                    gemv_repacked_rows(out, r, &q_act, row_range)
+                }
+                SplitWeightStorage::Raw {
+                    quant,
+                    rows,
+                    cols,
+                    data,
+                } => {
+                    if row_range.end > *rows
+                        || row_range.start > row_range.end
+                        || out.len() != row_range.len()
+                        || input.len() != *cols
+                    {
+                        return Err(K3Error::TensorBoundsError {
+                            tensor_name: self.name.clone(),
+                            offset: row_range.start,
+                            byte_len: out.len(),
+                            buffer_len: *rows,
+                            reason: format!(
+                                "row-sliced GEMV shape mismatch (range={}..{}, rows={rows}, out={}, in={}, cols={cols})",
+                                row_range.start,
+                                row_range.end,
+                                out.len(),
+                                input.len(),
+                            ),
+                        });
+                    }
+                    let row_bytes = quant_row_bytes(*cols, *quant).ok_or_else(|| {
+                        K3Error::unsupported_tensor_quant("phi3", &self.name, *quant)
+                    })?;
+                    let sub_shape = [*cols, row_range.len()];
+                    let view = TensorView::from_bytes(
+                        &self.name,
+                        *quant,
+                        &sub_shape,
+                        0,
+                        &data[row_range.start * row_bytes..row_range.end * row_bytes],
+                    )?;
+                    project_matvec_in_scope(out, &view, input, None)
+                }
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -625,7 +839,13 @@ impl Phi3SplitMatrix {
         q_act: &QuantizedActQ8View<'_>,
         row_range: Range<usize>,
     ) -> Result<(), K3Error> {
-        gemv_repacked_view_rows(out, &self.repacked, q_act, row_range)
+        match &self.storage {
+            SplitWeightStorage::Repacked(r) => gemv_repacked_view_rows(out, r, q_act, row_range),
+            SplitWeightStorage::Raw { quant, .. } => Err(K3Error::CapabilityMismatch {
+                architecture: "phi3".to_owned(),
+                reason: format!("streaming IQ format {quant:?} requires gemv_raw_in_scope"),
+            }),
+        }
     }
 
     /// Dispatches `REPACK_TILE_ROWS`-aligned row-sliced `M = 1` GEMV over an arena-backed
@@ -672,8 +892,13 @@ impl Phi3SplitMatrix {
     pub fn gemv_parallel(&self, out: &mut [f32], input: &[f32]) -> Result<(), K3Error> {
         #[cfg(feature = "with-kernels")]
         {
-            let q_act = QuantizedActQ8::quantize_row(input)?;
-            self.gemv_quantized_parallel(out, &q_act)
+            match &self.storage {
+                SplitWeightStorage::Repacked(_) => {
+                    let q_act = QuantizedActQ8::quantize_row(input)?;
+                    self.gemv_quantized_parallel(out, &q_act)
+                }
+                SplitWeightStorage::Raw { .. } => self.gemv_raw_in_scope(out, input, None),
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -730,9 +955,18 @@ impl Phi3SplitMatrix {
         }
         #[cfg(feature = "with-kernels")]
         {
-            let mut q_act = QuantizedActQ8::new();
-            q_act.quantize_into(input, m, cols)?;
-            self.gemm_quantized_parallel(out, &q_act, m)
+            match &self.storage {
+                SplitWeightStorage::Repacked(r) => {
+                    let mut q_act = QuantizedActQ8::new();
+                    q_act.quantize_into(input, m, r.cols())?;
+                    self.gemm_quantized_parallel(out, &q_act, m)
+                }
+                SplitWeightStorage::Raw { .. } => {
+                    let mut prequant = PreQuantizedInput::new();
+                    prequant.begin_batch(m, cols);
+                    self.gemm_raw_with_prequant(out, input, m, &mut prequant)
+                }
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -764,7 +998,13 @@ impl Phi3SplitMatrix {
     /// Returns [`K3Error::TensorBoundsError`] if dimensions mismatch.
     #[cfg(feature = "with-kernels")]
     pub fn gemm_quantized(&self, out: &mut [f32], q_act: &QuantizedActQ8) -> Result<(), K3Error> {
-        gemm_repacked(out, &self.repacked, q_act)
+        match &self.storage {
+            SplitWeightStorage::Repacked(r) => gemm_repacked(out, r, q_act),
+            SplitWeightStorage::Raw { quant, .. } => Err(K3Error::CapabilityMismatch {
+                architecture: "phi3".to_owned(),
+                reason: format!("streaming IQ format {quant:?} requires gemm_raw_with_prequant"),
+            }),
+        }
     }
 
     /// Computes row-sliced batched GEMM (`[M, cols] x [row_range, cols]^T -> [M, row_range.len()]`)
@@ -779,7 +1019,13 @@ impl Phi3SplitMatrix {
         q_act: &QuantizedActQ8,
         row_range: Range<usize>,
     ) -> Result<(), K3Error> {
-        gemm_repacked_rows(out, &self.repacked, q_act, row_range)
+        match &self.storage {
+            SplitWeightStorage::Repacked(r) => gemm_repacked_rows(out, r, q_act, row_range),
+            SplitWeightStorage::Raw { quant, .. } => Err(K3Error::CapabilityMismatch {
+                architecture: "phi3".to_owned(),
+                reason: format!("streaming IQ format {quant:?} requires gemm_raw_with_prequant"),
+            }),
+        }
     }
 
     /// Dispatches row-sliced `gemm_repacked_rows` across active `WorkerPool` threads on
@@ -1217,4 +1463,28 @@ fn split_layer_mlp_up(
         hidden,
     )?;
     Ok((wgate, wup))
+}
+
+#[cfg(all(test, feature = "with-kernels"))]
+mod iq_split_tests {
+    use super::*;
+
+    #[test]
+    fn test_phi3_split_matrix_gemv_parallel_supports_raw_iq() {
+        let cols = 256_usize;
+        let rows = 8_usize;
+        let row_bytes = QuantType::IQ4_XS.block_bytes();
+        let raw = vec![0_u8; rows * row_bytes];
+        let shape = [cols, rows];
+        let view = TensorView::from_bytes("iq4_xs_split", QuantType::IQ4_XS, &shape, 0, &raw)
+            .expect("iq4_xs view");
+        let mat = Phi3SplitMatrix::from_tensor(&view, rows, cols).expect("build raw IQ split");
+        let input = vec![0.1_f32; cols];
+        let mut out_seq = vec![0.0_f32; rows];
+        let mut out_par = vec![0.0_f32; rows];
+        mat.gemv(&mut out_seq, &input).expect("gemv");
+        mat.gemv_parallel(&mut out_par, &input)
+            .expect("gemv_parallel must handle SplitWeightStorage::Raw IQ* weights");
+        assert_eq!(out_seq, out_par);
+    }
 }

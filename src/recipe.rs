@@ -6,14 +6,21 @@
 //! `0..=pos` [`KvCacheView`] causal GQA attention, and tied/untied LM head projection.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use jero_core::{
     ArchRecipe, ExecutionContext, GgufArray, GgufFile, GgufValue, K3Error, KvCacheView, KvGeometry,
     ModelMetadata, ModelWeights, QuantType, ScratchScope, ScratchWorkspace, StopCriteria,
     TensorView,
 };
+#[cfg(all(feature = "with-kernels", not(miri)))]
+use jero_kernels_rvv::matmul_prequant_q8_parallel;
 #[cfg(feature = "with-kernels")]
-use jero_kernels_rvv::{QuantizedActQ8, QuantizedActQ8View, RopeType, apply_rope_with_cos_sin};
+use jero_kernels_rvv::{
+    PreQuantizedInput, QuantizedActQ8, QuantizedActQ8View, RopeType, apply_rope_with_cos_sin,
+};
 
 #[cfg(feature = "with-kernels")]
 use crate::quant::{SharedQ8Input, project_matvec_in_scope, project_matvec_shared_q8};
@@ -23,6 +30,106 @@ use crate::quant::{
     rmsnorm_batch_f32, rmsnorm_f32, swiglu_layer_f32, with_2d_rows_view,
 };
 use crate::repack::{Phi3LayerDescriptor, Phi3LayerRepack, Phi3ModelRepack};
+
+const MAX_CACHED_NORM_VECTORS: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct NormCacheKey {
+    ptr: usize,
+    byte_len: usize,
+    quant: QuantType,
+    expected_len: usize,
+    fingerprint: u64,
+}
+
+#[derive(Debug, Default)]
+struct Phi3NormCache {
+    entries: HashMap<NormCacheKey, Arc<[f32]>>,
+    order: VecDeque<NormCacheKey>,
+}
+
+static PHI3_NORM_CACHE: OnceLock<RwLock<Phi3NormCache>> = OnceLock::new();
+static PHI3_NORM_CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
+
+fn norm_cache() -> &'static RwLock<Phi3NormCache> {
+    PHI3_NORM_CACHE.get_or_init(|| RwLock::new(Phi3NormCache::default()))
+}
+
+fn fingerprint_bytes(raw: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (raw.len() as u64);
+    for &b in raw {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn get_or_decode_cached_norm(
+    tensor: &TensorView<'_>,
+    expected_len: usize,
+) -> Result<Arc<[f32]>, K3Error> {
+    let raw = tensor.as_bytes();
+    let key = NormCacheKey {
+        ptr: raw.as_ptr() as usize,
+        byte_len: raw.len(),
+        quant: tensor.quant(),
+        expected_len,
+        fingerprint: fingerprint_bytes(raw),
+    };
+
+    if let Ok(guard) = norm_cache().read()
+        && let Some(cached) = guard.entries.get(&key)
+    {
+        let cloned = Arc::clone(cached);
+        PHI3_NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(cloned);
+    }
+
+    let mut decoded = vec![0.0_f32; expected_len];
+    decode_1d_norm_into(tensor, expected_len, &mut decoded)?;
+    let arc: Arc<[f32]> = Arc::from(decoded);
+
+    if let Ok(mut guard) = norm_cache().write()
+        && !guard.entries.contains_key(&key)
+    {
+        while guard.entries.len() >= MAX_CACHED_NORM_VECTORS {
+            if let Some(evicted) = guard.order.pop_front() {
+                guard.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        guard.order.push_back(key);
+        guard.entries.insert(key, Arc::clone(&arc));
+    }
+
+    Ok(arc)
+}
+
+fn get_or_decode_cached_ffn_norm(
+    desc: &Phi3LayerDescriptor,
+    hidden: usize,
+    weights: &dyn ModelWeights,
+) -> Result<Arc<[f32]>, K3Error> {
+    let view = if weights.contains_tensor(desc.ffn_norm()) {
+        weights.tensor(desc.ffn_norm())?
+    } else {
+        weights.tensor(desc.post_attention_norm())?
+    };
+    get_or_decode_cached_norm(&view, hidden)
+}
+
+/// Returns the number of 1D `RMSNorm` weight vectors currently stored in the `OnceLock` cache.
+#[must_use]
+pub fn cached_norm_count() -> usize {
+    norm_cache().read().map_or(0, |guard| guard.entries.len())
+}
+
+/// Returns the cumulative number of `OnceLock` 1D `RMSNorm` cache hits across calls.
+#[must_use]
+pub fn norm_cache_hits() -> usize {
+    PHI3_NORM_CACHE_HITS.load(Ordering::Relaxed)
+}
 
 thread_local! {
     static TL_FALLBACK_DECODE_SCRATCH: RefCell<Option<ScratchWorkspace>> = const { RefCell::new(None) };
@@ -421,8 +528,16 @@ impl Phi3Recipe {
         let mut recipe = Self::from_metadata(gguf.metadata())?;
         let arch = recipe.architecture;
 
-        if let Some(orig_val) = lookup_phi_kv(gguf, arch, "rope.scaling.original_context_length")
-            && let Some(orig_ctx) = orig_val.as_usize()
+        if let Some(orig_val) = lookup_phi_kv_any(
+            gguf,
+            arch,
+            &[
+                "rope.scaling.original_context_length",
+                "rope.scaling.original_max_position_embeddings",
+                "original_max_position_embeddings",
+                "context_length_original",
+            ],
+        ) && let Some(orig_ctx) = orig_val.as_usize()
             && orig_ctx > 0
         {
             recipe.original_max_position_embeddings = orig_ctx;
@@ -446,66 +561,13 @@ impl Phi3Recipe {
 
         let scaling_type =
             lookup_phi_kv(gguf, arch, "rope.scaling.type").and_then(GgufValue::as_str);
-        let kv_short = lookup_phi_kv(gguf, arch, "rope.scaling.short_factor")
-            .map(|v| extract_positive_f32_vec(arch, "rope.scaling.short_factor", v))
-            .transpose()?;
-        let kv_long = lookup_phi_kv(gguf, arch, "rope.scaling.long_factor")
-            .map(|v| extract_positive_f32_vec(arch, "rope.scaling.long_factor", v))
-            .transpose()?;
-        let short_opt = match kv_short {
-            Some(v) => Some(v),
-            None => extract_f32_factor_tensor(gguf, arch, "rope_factors_short.weight")?,
-        };
-        let long_opt = match kv_long {
-            Some(v) => Some(v),
-            None => extract_f32_factor_tensor(gguf, arch, "rope_factors_long.weight")?,
-        };
-
-        let is_longrope =
-            scaling_type == Some("longrope") || short_opt.is_some() || long_opt.is_some();
-
-        if is_longrope {
-            let short_factor = short_opt.ok_or_else(|| K3Error::CapabilityMismatch {
-                architecture: arch.to_owned(),
-                reason: "LongRoPE scaling requires rope.scaling.short_factor or rope_factors_short.weight".to_owned(),
-            })?;
-            let long_factor = long_opt.ok_or_else(|| K3Error::CapabilityMismatch {
-                architecture: arch.to_owned(),
-                reason:
-                    "LongRoPE scaling requires rope.scaling.long_factor or rope_factors_long.weight"
-                        .to_owned(),
-            })?;
-
-            let expected_len = recipe.effective_rotary_dim() / 2;
-            if short_factor.len() != expected_len || long_factor.len() != expected_len {
-                return Err(K3Error::CapabilityMismatch {
-                    architecture: arch.to_owned(),
-                    reason: format!(
-                        "LongRoPE factor length mismatch: expected {expected_len} (rotary_dim/2), \
-                         got short={} and long={}",
-                        short_factor.len(),
-                        long_factor.len()
-                    ),
-                });
-            }
-
-            recipe.rope_scaling = RopeScalingConfig::LongRope {
-                short_factor,
-                long_factor,
-                original_max_position_embeddings: recipe.original_max_position_embeddings,
-            };
-        } else if scaling_type == Some("linear")
-            && let Some(factor_val) = lookup_phi_kv(gguf, arch, "rope.scaling.factor")
-        {
-            let factor = factor_val
-                .as_f32()
-                .filter(|&f| f.is_finite() && f > 0.0)
-                .ok_or_else(|| K3Error::CapabilityMismatch {
-                    architecture: arch.to_owned(),
-                    reason: "linear rope.scaling.factor must be finite and > 0.0".to_owned(),
-                })?;
-            recipe.rope_scaling = RopeScalingConfig::Linear { factor };
-        }
+        recipe.rope_scaling = hydrate_rope_scaling(
+            gguf,
+            arch,
+            scaling_type,
+            recipe.effective_rotary_dim() / 2,
+            recipe.original_max_position_embeddings,
+        )?;
 
         recipe.validate_gguf_contracts(gguf)?;
         Ok(recipe)
@@ -604,6 +666,8 @@ impl Phi3Recipe {
     }
 
     fn fill_long_rope_cos_sin(&self, abs_pos: usize, cos_out: &mut [f32], sin_out: &mut [f32]) {
+        type Phi3InvFreqEntry = ((usize, u32, u32, bool, u64), Vec<f32>);
+
         let rotary_dim = self.effective_rotary_dim();
         let half = rotary_dim / 2;
         if half == 0 {
@@ -620,15 +684,49 @@ impl Phi3Recipe {
         #[expect(clippy::cast_precision_loss, reason = "sequence position fits in f32")]
         let pos_f32 = abs_pos as f32;
 
-        for i in 0..half {
-            let ext = factors.map_or(linear_factor, |f| f[i]);
-            #[expect(clippy::cast_precision_loss, reason = "pair index fits in f32")]
-            let exponent = (2.0_f32 * (i as f32)) / rot_f32;
-            let inv_freq = 1.0_f32 / (self.rope_theta.powf(exponent) * ext);
-            let (sin_a, cos_a) = (pos_f32 * inv_freq).sin_cos();
-            cos_out[i] = cos_a * attn_scale;
-            sin_out[i] = sin_a * attn_scale;
+        let mut fp = 0xcbf2_9ce4_8422_2325_u64;
+        if let Some(fs) = factors {
+            for &v in fs {
+                fp ^= u64::from(v.to_bits());
+                fp = fp.wrapping_mul(0x0100_0000_01b3);
+            }
         }
+        let key = (
+            rotary_dim,
+            self.rope_theta.to_bits(),
+            linear_factor.to_bits(),
+            factors.is_some(),
+            fp,
+        );
+
+        thread_local! {
+            static PHI3_INV_FREQ_CACHE: RefCell<Option<Phi3InvFreqEntry>> =
+                const { RefCell::new(None) };
+        }
+
+        PHI3_INV_FREQ_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let needs_build = !matches!(
+                cache.as_ref(),
+                Some((k, v)) if *k == key && v.len() == half
+            );
+            if needs_build {
+                let mut inv = Vec::with_capacity(half);
+                for i in 0..half {
+                    let ext = factors.map_or(linear_factor, |f| f[i]);
+                    #[expect(clippy::cast_precision_loss, reason = "pair index fits in f32")]
+                    let exponent = (2.0_f32 * (i as f32)) / rot_f32;
+                    inv.push(1.0_f32 / (self.rope_theta.powf(exponent) * ext));
+                }
+                *cache = Some((key, inv));
+            }
+            let inv_freqs = &cache.as_ref().expect("PHI3_INV_FREQ_CACHE populated").1;
+            for i in 0..half {
+                let (sin_a, cos_a) = (pos_f32 * inv_freqs[i]).sin_cos();
+                cos_out[i] = cos_a * attn_scale;
+                sin_out[i] = sin_a * attn_scale;
+            }
+        });
     }
 
     #[cfg_attr(
@@ -909,11 +1007,11 @@ impl Phi3Recipe {
             project_repacked_qkv(lr, workspace)
         } else {
             let norm_view = weights.tensor(desc.attn_norm())?;
-            decode_1d_norm_into(&norm_view, hidden, workspace.norm_w)?;
+            let cached_norm = get_or_decode_cached_norm(&norm_view, hidden)?;
             rmsnorm_f32(
                 workspace.normed,
                 workspace.hidden,
-                workspace.norm_w,
+                &cached_norm,
                 self.rms_eps,
             )?;
             project_layer_qkv(
@@ -939,9 +1037,19 @@ impl Phi3Recipe {
         if let Some(lr) = layer_repack {
             #[cfg(feature = "with-kernels")]
             {
-                let q_act =
-                    QuantizedActQ8View::quantize_row_in_scope(workspace.attn_out, workspace.scope)?;
-                lr.wo().gemv_view_parallel(workspace.proj_hidden, &q_act)?;
+                if lr.wo().is_raw_storage() {
+                    lr.wo().gemv_raw_in_scope(
+                        workspace.proj_hidden,
+                        workspace.attn_out,
+                        Some(workspace.scope),
+                    )?;
+                } else {
+                    let q_act = QuantizedActQ8View::quantize_row_in_scope(
+                        workspace.attn_out,
+                        workspace.scope,
+                    )?;
+                    lr.wo().gemv_view_parallel(workspace.proj_hidden, &q_act)?;
+                }
             }
             #[cfg(not(feature = "with-kernels"))]
             {
@@ -981,11 +1089,11 @@ impl Phi3Recipe {
             )?;
             project_repacked_mlp_up(lr, workspace)?;
         } else {
-            load_ffn_norm_into(desc, hidden, weights, workspace.norm_w)?;
+            let cached_norm = get_or_decode_cached_ffn_norm(desc, hidden, weights)?;
             rmsnorm_f32(
                 workspace.normed,
                 workspace.hidden,
-                workspace.norm_w,
+                &cached_norm,
                 self.rms_eps,
             )?;
             project_layer_mlp_up(
@@ -1002,10 +1110,20 @@ impl Phi3Recipe {
         if let Some(lr) = layer_repack {
             #[cfg(feature = "with-kernels")]
             {
-                let q_act =
-                    QuantizedActQ8View::quantize_row_in_scope(workspace.ffn_act, workspace.scope)?;
-                lr.wdown()
-                    .gemv_view_parallel(workspace.proj_hidden, &q_act)?;
+                if lr.wdown().is_raw_storage() {
+                    lr.wdown().gemv_raw_in_scope(
+                        workspace.proj_hidden,
+                        workspace.ffn_act,
+                        Some(workspace.scope),
+                    )?;
+                } else {
+                    let q_act = QuantizedActQ8View::quantize_row_in_scope(
+                        workspace.ffn_act,
+                        workspace.scope,
+                    )?;
+                    lr.wdown()
+                        .gemv_view_parallel(workspace.proj_hidden, &q_act)?;
+                }
             }
             #[cfg(not(feature = "with-kernels"))]
             {
@@ -1071,9 +1189,10 @@ impl Phi3Recipe {
             rmsnorm_f32(normed_out, hidden_state, cache.output_norm(), self.rms_eps)?;
             weights.tensor(cache.lm_head_tensor_name())?
         } else {
+            let _ = scratch_norm_w;
             let out_norm_view = weights.tensor("output_norm.weight")?;
-            decode_1d_norm_into(&out_norm_view, hidden, scratch_norm_w)?;
-            rmsnorm_f32(normed_out, hidden_state, scratch_norm_w, self.rms_eps)?;
+            let cached_norm = get_or_decode_cached_norm(&out_norm_view, hidden)?;
+            rmsnorm_f32(normed_out, hidden_state, &cached_norm, self.rms_eps)?;
             if weights.contains_tensor("output.weight") {
                 weights.tensor("output.weight")?
             } else {
@@ -1130,7 +1249,6 @@ struct BatchPrefillWorkspace {
     hidden: Vec<f32>,
     normed: Vec<f32>,
     proj_hidden: Vec<f32>,
-    single_normed: Vec<f32>,
     unit_norm: Vec<f32>,
     q: Vec<f32>,
     k: Vec<f32>,
@@ -1144,6 +1262,8 @@ struct BatchPrefillWorkspace {
     scores_scratch: Vec<f32>,
     #[cfg(feature = "with-kernels")]
     q_act: QuantizedActQ8,
+    #[cfg(feature = "with-kernels")]
+    prequant: PreQuantizedInput,
 }
 
 impl BatchPrefillWorkspace {
@@ -1160,7 +1280,6 @@ impl BatchPrefillWorkspace {
             hidden: vec![0.0_f32; m * hidden],
             normed: vec![0.0_f32; m * hidden],
             proj_hidden: vec![0.0_f32; m * hidden],
-            single_normed: vec![0.0_f32; hidden],
             unit_norm: vec![1.0_f32; hidden],
             q: vec![0.0_f32; m * total_q],
             k: vec![0.0_f32; m * total_kv],
@@ -1174,6 +1293,8 @@ impl BatchPrefillWorkspace {
             scores_scratch: vec![0.0_f32; scratch_len],
             #[cfg(feature = "with-kernels")]
             q_act: QuantizedActQ8::new(),
+            #[cfg(feature = "with-kernels")]
+            prequant: PreQuantizedInput::new(),
         }
     }
 }
@@ -1235,10 +1356,24 @@ fn project_repacked_batch_qkv(
     #[cfg(feature = "with-kernels")]
     {
         let hidden = lr.wq().cols();
-        ws.q_act.quantize_into(&ws.normed, m, hidden)?;
-        lr.wq().gemm_quantized_parallel(&mut ws.q, &ws.q_act, m)?;
-        lr.wk().gemm_quantized_parallel(&mut ws.k, &ws.q_act, m)?;
-        lr.wv().gemm_quantized_parallel(&mut ws.v, &ws.q_act, m)
+        let has_repacked =
+            !lr.wq().is_raw_storage() || !lr.wk().is_raw_storage() || !lr.wv().is_raw_storage();
+        if has_repacked {
+            ws.q_act.quantize_into(&ws.normed, m, hidden)?;
+        }
+        ws.prequant.begin_batch(m, hidden);
+        for (dst, mat) in [
+            (&mut ws.q, lr.wq()),
+            (&mut ws.k, lr.wk()),
+            (&mut ws.v, lr.wv()),
+        ] {
+            if mat.is_raw_storage() {
+                mat.gemm_raw_with_prequant(dst, &ws.normed, m, &mut ws.prequant)?;
+            } else {
+                mat.gemm_quantized_parallel(dst, &ws.q_act, m)?;
+            }
+        }
+        Ok(())
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -1256,6 +1391,15 @@ fn project_repacked_batch_o(
     #[cfg(feature = "with-kernels")]
     {
         let total_q = lr.wo().cols();
+        if lr.wo().is_raw_storage() {
+            ws.prequant.begin_batch(m, total_q);
+            return lr.wo().gemm_raw_with_prequant(
+                &mut ws.proj_hidden,
+                &ws.attn_out,
+                m,
+                &mut ws.prequant,
+            );
+        }
         ws.q_act.quantize_into(&ws.attn_out, m, total_q)?;
         lr.wo()
             .gemm_quantized_parallel(&mut ws.proj_hidden, &ws.q_act, m)
@@ -1275,11 +1419,28 @@ fn project_repacked_batch_mlp(
     {
         let hidden = lr.wgate().cols();
         let ffn_dim = lr.wdown().cols();
-        ws.q_act.quantize_into(&ws.normed, m, hidden)?;
-        lr.wgate()
-            .gemm_quantized_parallel(&mut ws.gate, &ws.q_act, m)?;
-        lr.wup().gemm_quantized_parallel(&mut ws.up, &ws.q_act, m)?;
+        let has_repacked_up = !lr.wgate().is_raw_storage() || !lr.wup().is_raw_storage();
+        if has_repacked_up {
+            ws.q_act.quantize_into(&ws.normed, m, hidden)?;
+        }
+        ws.prequant.begin_batch(m, hidden);
+        for (dst, mat) in [(&mut ws.gate, lr.wgate()), (&mut ws.up, lr.wup())] {
+            if mat.is_raw_storage() {
+                mat.gemm_raw_with_prequant(dst, &ws.normed, m, &mut ws.prequant)?;
+            } else {
+                mat.gemm_quantized_parallel(dst, &ws.q_act, m)?;
+            }
+        }
         swiglu_layer_f32(&mut ws.ffn_act, &ws.gate, &ws.up)?;
+        if lr.wdown().is_raw_storage() {
+            ws.prequant.begin_batch(m, ffn_dim);
+            return lr.wdown().gemm_raw_with_prequant(
+                &mut ws.proj_hidden,
+                &ws.ffn_act,
+                m,
+                &mut ws.prequant,
+            );
+        }
         ws.q_act.quantize_into(&ws.ffn_act, m, ffn_dim)?;
         lr.wdown()
             .gemm_quantized_parallel(&mut ws.proj_hidden, &ws.q_act, m)
@@ -1354,10 +1515,30 @@ fn project_repacked_qkv(
 ) -> Result<(), K3Error> {
     #[cfg(feature = "with-kernels")]
     {
-        let q_act = QuantizedActQ8View::quantize_row_in_scope(workspace.normed, workspace.scope)?;
-        lr.wq().gemv_view_parallel(workspace.q, &q_act)?;
-        lr.wk().gemv_view_parallel(workspace.k, &q_act)?;
-        lr.wv().gemv_view_parallel(workspace.v, &q_act)
+        let has_repacked =
+            !lr.wq().is_raw_storage() || !lr.wk().is_raw_storage() || !lr.wv().is_raw_storage();
+        if has_repacked {
+            let q_act =
+                QuantizedActQ8View::quantize_row_in_scope(workspace.normed, workspace.scope)?;
+            for (dst, mat) in [
+                (&mut *workspace.q, lr.wq()),
+                (&mut *workspace.k, lr.wk()),
+                (&mut *workspace.v, lr.wv()),
+            ] {
+                if mat.is_raw_storage() {
+                    mat.gemv_raw_in_scope(dst, workspace.normed, Some(workspace.scope))?;
+                } else {
+                    mat.gemv_view_parallel(dst, &q_act)?;
+                }
+            }
+            return Ok(());
+        }
+        lr.wq()
+            .gemv_raw_in_scope(workspace.q, workspace.normed, Some(workspace.scope))?;
+        lr.wk()
+            .gemv_raw_in_scope(workspace.k, workspace.normed, Some(workspace.scope))?;
+        lr.wv()
+            .gemv_raw_in_scope(workspace.v, workspace.normed, Some(workspace.scope))
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -1373,9 +1554,26 @@ fn project_repacked_mlp_up(
 ) -> Result<(), K3Error> {
     #[cfg(feature = "with-kernels")]
     {
-        let q_act = QuantizedActQ8View::quantize_row_in_scope(workspace.normed, workspace.scope)?;
-        lr.wgate().gemv_view_parallel(workspace.gate, &q_act)?;
-        lr.wup().gemv_view_parallel(workspace.up, &q_act)
+        let has_repacked = !lr.wgate().is_raw_storage() || !lr.wup().is_raw_storage();
+        if has_repacked {
+            let q_act =
+                QuantizedActQ8View::quantize_row_in_scope(workspace.normed, workspace.scope)?;
+            for (dst, mat) in [
+                (&mut *workspace.gate, lr.wgate()),
+                (&mut *workspace.up, lr.wup()),
+            ] {
+                if mat.is_raw_storage() {
+                    mat.gemv_raw_in_scope(dst, workspace.normed, Some(workspace.scope))?;
+                } else {
+                    mat.gemv_view_parallel(dst, &q_act)?;
+                }
+            }
+            return Ok(());
+        }
+        lr.wgate()
+            .gemv_raw_in_scope(workspace.gate, workspace.normed, Some(workspace.scope))?;
+        lr.wup()
+            .gemv_raw_in_scope(workspace.up, workspace.normed, Some(workspace.scope))
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -2059,7 +2257,7 @@ impl Phi3Recipe {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "direct prefill layer routes M<4 to Q8 decode kernels and M>=4 to batched matmul without 8x16 repack"
+        reason = "direct prefill layer routes M<2 to Q8 decode kernels and M>=2 to batched matmul without 8x16 repack"
     )]
     fn forward_direct_prefill_layer(
         &self,
@@ -2072,7 +2270,7 @@ impl Phi3Recipe {
         ws: &mut BatchPrefillWorkspace,
     ) -> Result<(), K3Error> {
         #[cfg(all(feature = "with-kernels", not(miri)))]
-        if m >= 4 {
+        if m >= 2 {
             return self.forward_batched_quant_prefill_layer(
                 layer, weights, m, start_pos, end_pos, kv_view, ws,
             );
@@ -2123,16 +2321,17 @@ impl Phi3Recipe {
         let total_kv = self.n_heads_kv * self.head_dim;
 
         let attn_norm_view = weights.tensor(desc.attn_norm())?;
-        decode_1d_norm_into(&attn_norm_view, hidden, &mut ws.single_normed)?;
+        let cached_attn_norm = get_or_decode_cached_norm(&attn_norm_view, hidden)?;
         rmsnorm_batch_f32(
             &mut ws.normed,
             &ws.hidden,
-            &ws.single_normed,
+            &cached_attn_norm,
             m,
             hidden,
             self.rms_eps,
         )?;
         let normed = &ws.normed[..m * hidden];
+        ws.prequant.begin_batch(m, hidden);
 
         if let Ok(qkv_view) = weights.tensor(desc.attn_qkv()) {
             let (rows, _) = resolve_2d_dims(&qkv_view, hidden)?;
@@ -2154,22 +2353,47 @@ impl Phi3Recipe {
                 (total_q + total_kv, total_kv, &mut ws.v[..m * total_kv]),
             ] {
                 with_2d_rows_view(&qkv_view, row_start, row_count, hidden, |sub| {
-                    project_batched_tensor(dst, sub, normed, m, row_count, hidden)
+                    project_batched_tensor(dst, sub, normed, m, row_count, hidden, &mut ws.prequant)
                 })?;
             }
         } else {
             let q_v = weights.tensor(desc.attn_q())?;
             let k_v = weights.tensor(desc.attn_k())?;
             let v_v = weights.tensor(desc.attn_v())?;
-            project_batched_tensor(&mut ws.q[..m * total_q], &q_v, normed, m, total_q, hidden)?;
-            project_batched_tensor(&mut ws.k[..m * total_kv], &k_v, normed, m, total_kv, hidden)?;
-            project_batched_tensor(&mut ws.v[..m * total_kv], &v_v, normed, m, total_kv, hidden)?;
+            project_batched_tensor(
+                &mut ws.q[..m * total_q],
+                &q_v,
+                normed,
+                m,
+                total_q,
+                hidden,
+                &mut ws.prequant,
+            )?;
+            project_batched_tensor(
+                &mut ws.k[..m * total_kv],
+                &k_v,
+                normed,
+                m,
+                total_kv,
+                hidden,
+                &mut ws.prequant,
+            )?;
+            project_batched_tensor(
+                &mut ws.v[..m * total_kv],
+                &v_v,
+                normed,
+                m,
+                total_kv,
+                hidden,
+                &mut ws.prequant,
+            )?;
         }
 
         self.apply_rope_batch(&mut ws.q, &mut ws.k, m, start_pos, &mut ws.cos, &mut ws.sin)?;
         append_and_attend_layer_batch(self, layer, m, start_pos, end_pos, kv_view, ws)?;
 
         let o_view = weights.tensor(desc.attn_output())?;
+        ws.prequant.begin_batch(m, total_q);
         project_batched_tensor(
             &mut ws.proj_hidden[..m * hidden],
             &o_view,
@@ -2177,6 +2401,7 @@ impl Phi3Recipe {
             m,
             hidden,
             total_q,
+            &mut ws.prequant,
         )?;
         add_residual_in_place(&mut ws.hidden, &ws.proj_hidden);
         Ok(())
@@ -2193,16 +2418,17 @@ impl Phi3Recipe {
         let hidden = self.hidden_dim;
         let ffn_dim = self.ffn_dim;
 
-        load_ffn_norm_into(desc, hidden, weights, &mut ws.single_normed)?;
+        let cached_ffn_norm = get_or_decode_cached_ffn_norm(desc, hidden, weights)?;
         rmsnorm_batch_f32(
             &mut ws.normed,
             &ws.hidden,
-            &ws.single_normed,
+            &cached_ffn_norm,
             m,
             hidden,
             self.rms_eps,
         )?;
         let ffn_normed = &ws.normed[..m * hidden];
+        ws.prequant.begin_batch(m, hidden);
         let up_view = weights.tensor(desc.ffn_up())?;
         let (up_rows, _) = resolve_2d_dims(&up_view, hidden)?;
         if up_rows == 2 * ffn_dim {
@@ -2214,6 +2440,7 @@ impl Phi3Recipe {
                     m,
                     ffn_dim,
                     hidden,
+                    &mut ws.prequant,
                 )
             })?;
             with_2d_rows_view(&up_view, ffn_dim, ffn_dim, hidden, |u_sub| {
@@ -2224,6 +2451,7 @@ impl Phi3Recipe {
                     m,
                     ffn_dim,
                     hidden,
+                    &mut ws.prequant,
                 )
             })?;
         } else if up_rows == ffn_dim {
@@ -2235,6 +2463,7 @@ impl Phi3Recipe {
                 m,
                 ffn_dim,
                 hidden,
+                &mut ws.prequant,
             )?;
             project_batched_tensor(
                 &mut ws.up[..m * ffn_dim],
@@ -2243,6 +2472,7 @@ impl Phi3Recipe {
                 m,
                 ffn_dim,
                 hidden,
+                &mut ws.prequant,
             )?;
         } else {
             return Err(K3Error::TensorBoundsError {
@@ -2259,6 +2489,7 @@ impl Phi3Recipe {
         swiglu_layer_f32(&mut ws.ffn_act, &ws.gate, &ws.up)?;
 
         let down_view = weights.tensor(desc.ffn_down())?;
+        ws.prequant.begin_batch(m, ffn_dim);
         project_batched_tensor(
             &mut ws.proj_hidden[..m * hidden],
             &down_view,
@@ -2266,6 +2497,7 @@ impl Phi3Recipe {
             m,
             hidden,
             ffn_dim,
+            &mut ws.prequant,
         )?;
         add_residual_in_place(&mut ws.hidden, &ws.proj_hidden);
         Ok(())
@@ -2292,11 +2524,11 @@ impl Phi3Recipe {
 
         let desc = Phi3LayerDescriptor::for_layer(layer);
         let attn_norm_view = weights.tensor(desc.attn_norm())?;
-        decode_1d_norm_into(&attn_norm_view, hidden, &mut ws.single_normed)?;
+        let cached_attn_norm = get_or_decode_cached_norm(&attn_norm_view, hidden)?;
         rmsnorm_batch_f32(
             &mut ws.normed,
             &ws.hidden,
-            &ws.single_normed,
+            &cached_attn_norm,
             m,
             hidden,
             self.rms_eps,
@@ -2328,11 +2560,11 @@ impl Phi3Recipe {
         }
         add_residual_in_place(&mut ws.hidden, &ws.proj_hidden);
 
-        load_ffn_norm_into(&desc, hidden, weights, &mut ws.single_normed)?;
+        let cached_ffn_norm = get_or_decode_cached_ffn_norm(&desc, hidden, weights)?;
         rmsnorm_batch_f32(
             &mut ws.normed,
             &ws.hidden,
-            &ws.single_normed,
+            &cached_ffn_norm,
             m,
             hidden,
             self.rms_eps,
@@ -2465,10 +2697,10 @@ impl Phi3Recipe {
                 self.write_lm_logits(
                     weights,
                     &ws.hidden[last_offset..last_offset + self.hidden_dim],
-                    &mut ws.single_normed,
+                    &mut ws.normed[..self.hidden_dim],
                     logits_buf,
                     repack_cache,
-                    &mut ws.normed[..self.hidden_dim],
+                    &mut ws.unit_norm,
                     &mut ws.proj_hidden[..self.hidden_dim],
                     None,
                 )?;
@@ -2601,7 +2833,111 @@ fn lookup_phi_kv<'a>(
             return Some(val);
         }
     }
+    if arch != "phi4-mini" {
+        let phi4_mini_key = format!("phi4-mini.{suffix}");
+        if let Some(val) = gguf.metadata_value(&phi4_mini_key) {
+            return Some(val);
+        }
+    }
+    gguf.metadata_value(suffix)
+}
+
+fn lookup_phi_kv_any<'a>(
+    gguf: &'a GgufFile<'a>,
+    arch: &str,
+    suffixes: &[&str],
+) -> Option<&'a GgufValue<'a>> {
+    for &suffix in suffixes {
+        if let Some(val) = lookup_phi_kv(gguf, arch, suffix) {
+            return Some(val);
+        }
+    }
     None
+}
+
+fn hydrate_rope_scaling(
+    gguf: &GgufFile<'_>,
+    arch: &str,
+    scaling_type: Option<&str>,
+    expected_rotary_half: usize,
+    original_max_position_embeddings: usize,
+) -> Result<RopeScalingConfig, K3Error> {
+    let kv_short = lookup_phi_kv_any(
+        gguf,
+        arch,
+        &[
+            "rope.scaling.short_factor",
+            "rope.scaling.longrope_short_factor",
+            "longrope.short_factor",
+            "longrope_short_factor",
+        ],
+    )
+    .map(|v| extract_positive_f32_vec(arch, "longrope_short_factor", v))
+    .transpose()?;
+    let kv_long = lookup_phi_kv_any(
+        gguf,
+        arch,
+        &[
+            "rope.scaling.long_factor",
+            "rope.scaling.longrope_long_factor",
+            "longrope.long_factor",
+            "longrope_long_factor",
+        ],
+    )
+    .map(|v| extract_positive_f32_vec(arch, "longrope_long_factor", v))
+    .transpose()?;
+    let short_opt = match kv_short {
+        Some(v) => Some(v),
+        None => extract_f32_factor_tensor(gguf, arch, "rope_factors_short.weight")?,
+    };
+    let long_opt = match kv_long {
+        Some(v) => Some(v),
+        None => extract_f32_factor_tensor(gguf, arch, "rope_factors_long.weight")?,
+    };
+
+    if scaling_type == Some("longrope") || short_opt.is_some() || long_opt.is_some() {
+        let short_factor = short_opt.ok_or_else(|| K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason:
+                "LongRoPE scaling requires rope.scaling.short_factor or rope_factors_short.weight"
+                    .to_owned(),
+        })?;
+        let long_factor = long_opt.ok_or_else(|| K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason:
+                "LongRoPE scaling requires rope.scaling.long_factor or rope_factors_long.weight"
+                    .to_owned(),
+        })?;
+        if short_factor.len() != expected_rotary_half || long_factor.len() != expected_rotary_half {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: arch.to_owned(),
+                reason: format!(
+                    "LongRoPE factor length mismatch: expected {expected_rotary_half} \
+                     (rotary_dim/2), got short={} and long={}",
+                    short_factor.len(),
+                    long_factor.len()
+                ),
+            });
+        }
+        return Ok(RopeScalingConfig::LongRope {
+            short_factor,
+            long_factor,
+            original_max_position_embeddings,
+        });
+    }
+    if scaling_type == Some("linear")
+        && let Some(factor_val) = lookup_phi_kv(gguf, arch, "rope.scaling.factor")
+    {
+        let factor = factor_val
+            .as_f32()
+            .filter(|&f| f.is_finite() && f > 0.0)
+            .ok_or_else(|| K3Error::CapabilityMismatch {
+                architecture: arch.to_owned(),
+                reason: "linear rope.scaling.factor must be finite and > 0.0".to_owned(),
+            })?;
+        return Ok(RopeScalingConfig::Linear { factor });
+    }
+    Ok(RopeScalingConfig::None)
 }
 
 fn extract_positive_f32_vec(
@@ -2622,10 +2958,30 @@ fn extract_positive_f32_vec(
             reason = "LongRoPE scaling factors are small positive constants representable in f32"
         )]
         GgufArray::Float64(items) => items.iter().map(|&v| v as f32).collect(),
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "LongRoPE scaling integer values fit in f32"
+        )]
+        GgufArray::Uint32(items) => items.iter().map(|&v| v as f32).collect(),
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "LongRoPE scaling integer values fit in f32"
+        )]
+        GgufArray::Int32(items) => items.iter().map(|&v| v as f32).collect(),
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "LongRoPE scaling integer values fit in f32"
+        )]
+        GgufArray::Uint64(items) => items.iter().map(|&v| v as f32).collect(),
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "LongRoPE scaling integer values fit in f32"
+        )]
+        GgufArray::Int64(items) => items.iter().map(|&v| v as f32).collect(),
         _ => {
             return Err(K3Error::CapabilityMismatch {
                 architecture: arch.to_owned(),
-                reason: format!("{key} must be a Float32 or Float64 array"),
+                reason: format!("{key} must be a numeric GGUF array"),
             });
         }
     };
@@ -2695,6 +3051,7 @@ fn project_batched_tensor(
     m: usize,
     rows: usize,
     cols: usize,
+    prequant: &mut PreQuantizedInput,
 ) -> Result<(), K3Error> {
     if weights.quant() != QuantType::F32 {
         let (w_rows, _) = resolve_2d_dims(weights, cols)?;
@@ -2707,7 +3064,7 @@ fn project_batched_tensor(
                 reason: format!("weight matrix rows {w_rows} != expected {rows}"),
             });
         }
-        return jero_kernels_rvv::matmul_quant_parallel(out, weights, input, m);
+        return matmul_prequant_q8_parallel(out, weights, input, prequant, m);
     }
     for t in 0..m {
         project_matvec(
@@ -2897,20 +3254,6 @@ fn project_layer_mlp_up(
     }
 }
 
-fn load_ffn_norm_into(
-    desc: &Phi3LayerDescriptor,
-    hidden: usize,
-    weights: &dyn ModelWeights,
-    out: &mut [f32],
-) -> Result<(), K3Error> {
-    let view = if weights.contains_tensor(desc.ffn_norm()) {
-        weights.tensor(desc.ffn_norm())?
-    } else {
-        weights.tensor(desc.post_attention_norm())?
-    };
-    decode_1d_norm_into(&view, hidden, out)
-}
-
 fn synthesize_embedding(token_id: u32, out: &mut [f32]) {
     #[expect(
         clippy::cast_precision_loss,
@@ -2985,7 +3328,18 @@ impl ArchRecipe for Phi3Recipe {
                 | QuantType::Q4_K_M
                 | QuantType::Q5_K
                 | QuantType::Q6_K
-        )
+        ) || (cfg!(feature = "with-kernels")
+            && matches!(
+                quant,
+                QuantType::IQ2_XXS
+                    | QuantType::IQ2_XS
+                    | QuantType::IQ2_S
+                    | QuantType::IQ1_S
+                    | QuantType::IQ1_M
+                    | QuantType::IQ3_XXS
+                    | QuantType::IQ3_S
+                    | QuantType::IQ4_XS
+            ))
     }
 
     fn validate_model(
