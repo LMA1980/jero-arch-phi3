@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use jero_core::{
@@ -45,10 +46,10 @@ struct NormCacheKey {
 struct Phi3NormCache {
     entries: HashMap<NormCacheKey, Arc<[f32]>>,
     order: VecDeque<NormCacheKey>,
-    hits: usize,
 }
 
 static PHI3_NORM_CACHE: OnceLock<RwLock<Phi3NormCache>> = OnceLock::new();
+static PHI3_NORM_CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
 
 fn norm_cache() -> &'static RwLock<Phi3NormCache> {
     PHI3_NORM_CACHE.get_or_init(|| RwLock::new(Phi3NormCache::default()))
@@ -56,17 +57,9 @@ fn norm_cache() -> &'static RwLock<Phi3NormCache> {
 
 fn fingerprint_bytes(raw: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (raw.len() as u64);
-    let head = &raw[..raw.len().min(64)];
-    for &b in head {
+    for &b in raw {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    if raw.len() > 64 {
-        let tail = &raw[raw.len() - 64..];
-        for &b in tail {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
     }
     hash
 }
@@ -84,11 +77,11 @@ fn get_or_decode_cached_norm(
         fingerprint: fingerprint_bytes(raw),
     };
 
-    if let Ok(mut guard) = norm_cache().write()
+    if let Ok(guard) = norm_cache().read()
         && let Some(cached) = guard.entries.get(&key)
     {
         let cloned = Arc::clone(cached);
-        guard.hits = guard.hits.saturating_add(1);
+        PHI3_NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(cloned);
     }
 
@@ -135,7 +128,7 @@ pub fn cached_norm_count() -> usize {
 /// Returns the cumulative number of `OnceLock` 1D `RMSNorm` cache hits across calls.
 #[must_use]
 pub fn norm_cache_hits() -> usize {
-    norm_cache().read().map_or(0, |guard| guard.hits)
+    PHI3_NORM_CACHE_HITS.load(Ordering::Relaxed)
 }
 
 thread_local! {
@@ -3335,15 +3328,18 @@ impl ArchRecipe for Phi3Recipe {
                 | QuantType::Q4_K_M
                 | QuantType::Q5_K
                 | QuantType::Q6_K
-                | QuantType::IQ2_XXS
-                | QuantType::IQ2_XS
-                | QuantType::IQ2_S
-                | QuantType::IQ1_S
-                | QuantType::IQ1_M
-                | QuantType::IQ3_XXS
-                | QuantType::IQ3_S
-                | QuantType::IQ4_XS
-        )
+        ) || (cfg!(feature = "with-kernels")
+            && matches!(
+                quant,
+                QuantType::IQ2_XXS
+                    | QuantType::IQ2_XS
+                    | QuantType::IQ2_S
+                    | QuantType::IQ1_S
+                    | QuantType::IQ1_M
+                    | QuantType::IQ3_XXS
+                    | QuantType::IQ3_S
+                    | QuantType::IQ4_XS
+            ))
     }
 
     fn validate_model(

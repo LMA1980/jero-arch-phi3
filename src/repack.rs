@@ -892,8 +892,13 @@ impl Phi3SplitMatrix {
     pub fn gemv_parallel(&self, out: &mut [f32], input: &[f32]) -> Result<(), K3Error> {
         #[cfg(feature = "with-kernels")]
         {
-            let q_act = QuantizedActQ8::quantize_row(input)?;
-            self.gemv_quantized_parallel(out, &q_act)
+            match &self.storage {
+                SplitWeightStorage::Repacked(_) => {
+                    let q_act = QuantizedActQ8::quantize_row(input)?;
+                    self.gemv_quantized_parallel(out, &q_act)
+                }
+                SplitWeightStorage::Raw { .. } => self.gemv_raw_in_scope(out, input, None),
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -1458,4 +1463,28 @@ fn split_layer_mlp_up(
         hidden,
     )?;
     Ok((wgate, wup))
+}
+
+#[cfg(all(test, feature = "with-kernels"))]
+mod iq_split_tests {
+    use super::*;
+
+    #[test]
+    fn test_phi3_split_matrix_gemv_parallel_supports_raw_iq() {
+        let cols = 256_usize;
+        let rows = 8_usize;
+        let row_bytes = QuantType::IQ4_XS.block_bytes();
+        let raw = vec![0_u8; rows * row_bytes];
+        let shape = [cols, rows];
+        let view = TensorView::from_bytes("iq4_xs_split", QuantType::IQ4_XS, &shape, 0, &raw)
+            .expect("iq4_xs view");
+        let mat = Phi3SplitMatrix::from_tensor(&view, rows, cols).expect("build raw IQ split");
+        let input = vec![0.1_f32; cols];
+        let mut out_seq = vec![0.0_f32; rows];
+        let mut out_par = vec![0.0_f32; rows];
+        mat.gemv(&mut out_seq, &input).expect("gemv");
+        mat.gemv_parallel(&mut out_par, &input)
+            .expect("gemv_parallel must handle SplitWeightStorage::Raw IQ* weights");
+        assert_eq!(out_seq, out_par);
+    }
 }

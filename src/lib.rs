@@ -257,7 +257,12 @@ mod tests {
             QuantType::IQ3_S,
             QuantType::IQ4_XS,
         ] {
-            assert!(recipe.supports_quant(iq), "expected {iq:?} supported");
+            assert_eq!(
+                recipe.supports_quant(iq),
+                cfg!(feature = "with-kernels"),
+                "unexpected supports_quant({iq:?}) for with-kernels={}",
+                cfg!(feature = "with-kernels")
+            );
             assert!(
                 quant::quant_block_geometry(iq).is_some(),
                 "expected quant_block_geometry for {iq:?}"
