@@ -20,14 +20,17 @@ use jero_kernels_rvv::{
     quantize_row_q8_k, quantize_row_q8_k_in_scope, swiglu_f32, vec_dot_bf16, vec_dot_f16,
 };
 #[cfg(all(feature = "with-kernels", not(miri)))]
-use jero_kernels_rvv::{
-    gemv_q4_0_q8_0, gemv_q5_0_q8_0, gemv_q8_0_q8_0, gqa_causal_attention_prefill_kv_heads_f32,
-    gqa_kv_head_partition,
-};
+use jero_kernels_rvv::{gemv_q4_0_q8_0, gemv_q5_0_q8_0, gemv_q8_0_q8_0};
 #[cfg(all(feature = "with-kernels", miri))]
 use jero_kernels_rvv::{
     gemv_q4_0_q8_0_4x, gemv_q5_0_q8_0_4x, gemv_q8_0_q8_0_4x, vec_dot_q4_0, vec_dot_q5_0,
 };
+#[cfg(all(
+    feature = "with-kernels",
+    not(miri),
+    not(all(target_os = "macos", target_arch = "aarch64"))
+))]
+use jero_kernels_rvv::{gqa_causal_attention_prefill_kv_heads_f32, gqa_kv_head_partition};
 
 #[cfg(not(feature = "with-kernels"))]
 const Q4_0_BLOCK_ELEMENTS: usize = 32;
@@ -1656,7 +1659,53 @@ pub(crate) fn rmsnorm_batch_f32(
         });
     }
 
-    #[cfg(not(miri))]
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    {
+        if m.saturating_mul(hidden) < 524_288 {
+            for m_idx in 0..m {
+                let start = m_idx * hidden;
+                let end = start + hidden;
+                rmsnorm_f32(&mut output[start..end], &input[start..end], weight, eps)?;
+            }
+            return Ok(());
+        }
+        let out_addr = output.as_mut_ptr() as usize;
+        let has_err = core::sync::atomic::AtomicBool::new(false);
+        if jero_kernels_rvv::try_parallel_for_m5(m, |row_idx| {
+            if has_err.load(core::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let start = row_idx * hidden;
+            // SAFETY: Each `row_idx` writes a disjoint `[start..start + hidden]` row.
+            let out_row = unsafe {
+                core::slice::from_raw_parts_mut((out_addr as *mut f32).add(start), hidden)
+            };
+            if rmsnorm_f32(out_row, &input[start..start + hidden], weight, eps).is_err() {
+                has_err.store(true, core::sync::atomic::Ordering::Release);
+            }
+        }) {
+            if has_err.load(core::sync::atomic::Ordering::Acquire) {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: "rmsnorm_batch".to_owned(),
+                    offset: 0,
+                    byte_len: size_of_val(output),
+                    buffer_len: size_of_val(input),
+                    reason: "parallel rmsnorm_batch failed".to_owned(),
+                });
+            }
+            return Ok(());
+        }
+    }
+
+    #[cfg(all(
+        not(miri),
+        not(all(feature = "with-kernels", target_os = "macos", target_arch = "aarch64"))
+    ))]
     if m >= 2 && rayon::current_num_threads() > 1 {
         use rayon::prelude::*;
         return output
@@ -1676,7 +1725,11 @@ pub(crate) fn rmsnorm_batch_f32(
     Ok(())
 }
 
-#[cfg(all(feature = "with-kernels", not(miri)))]
+#[cfg(all(
+    feature = "with-kernels",
+    not(miri),
+    not(all(target_os = "macos", target_arch = "aarch64"))
+))]
 #[expect(
     clippy::too_many_arguments,
     reason = "matches gqa_causal_attention_prefill_kv_heads_f32 ABI"
@@ -1934,7 +1987,7 @@ pub(crate) fn gqa_prefill_causal_f32(
     {
         let config =
             AttentionMaskConfig::causal(start_pos, scale).with_sliding_window(sliding_window);
-        #[cfg(not(miri))]
+        #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
         {
             let workers = rayon::current_num_threads().min(n_heads_kv);
             if workers > 1 && n_heads_kv >= 2 {
